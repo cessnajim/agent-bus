@@ -15,7 +15,7 @@ import chase  # noqa: E402
 
 CAT = json.loads((ROOT / "catalog" / "topics.json").read_text())
 T = CAT["topics"]
-SEATS = ["Admin", "Grok Bot", "North Idaho Labs", "NatureNet", "Content Studio", "OAWJ Shop", "Claude Code"]
+SEATS = ["Admin", "Grok Bot", "North Idaho Labs", "NatureNet", "Content Studio", "OAWJ Shop", "Claude Code", "Antigravity"]
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=chase.BUS_TZ)
 
 
