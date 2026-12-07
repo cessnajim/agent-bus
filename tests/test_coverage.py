@@ -57,14 +57,17 @@ class Report(unittest.TestCase):
 
     def test_silent_and_ok(self):
         events = [ev("shop.order_received", "2026-10-15T10:00:00-07:00", "Sales"),
-                  ev("assets.ready", "2026-10-23T10:00:00-07:00", "stills & clips")]
+                  ev("assets.ready", "2026-10-23T10:00:00-07:00", "stills & clips"),
+                  ev("critic.pass", "2026-10-15T10:00:00-07:00", "Writing Critic")]
         r = self.rows(events)
-        self.assertEqual(r["OAWJ Shop"]["status"], "SILENT")      # 8d > 4d, old name "Sales" aliased
+        self.assertEqual(r["OAWJ Shop"]["status"], "ON_REQUEST")  # Jim 2026-12-07; old name "Sales" still aliased
+        self.assertIsNotNone(r["OAWJ Shop"]["last_event"])       # alias: Sales event counts as OAWJ Shop
+        self.assertEqual(r["Writing Critic"]["status"], "SILENT") # 8d > 3d
         self.assertEqual(r["Content Studio"]["status"], "OK")     # v8 merge alias normalized
         self.assertEqual(r["Ops"]["status"], "EXEMPT")            # retiring after 2026-11-08
         for a in ("Markets", "moms health", "ex wife watch"):
             self.assertEqual(r[a]["status"], "EXEMPT")
-        for a in ("Travel & Personal", "North Idaho Labs", "NatureNet"):
+        for a in ("Travel & Personal", "North Idaho Labs", "NatureNet", "OAWJ Shop"):
             self.assertEqual(r[a]["status"], "ON_REQUEST")       # never flagged silent
 
     def test_bus_test_ignored(self):
