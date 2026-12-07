@@ -1097,13 +1097,15 @@
         "Content Studio",
         "OAWJ Shop",
         "Claude Code",
-        "NatureNet"
+        "NatureNet",
+        "Antigravity"
       ],
       "subscribers": [
         "Admin",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "must_act": [],
       "required_refs": [
@@ -1203,7 +1205,8 @@
         "North Idaho Labs",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "subscribers": [
         "Admin",
@@ -1211,7 +1214,8 @@
         "Content Studio",
         "OAWJ Shop",
         "North Idaho Labs",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "must_act": [],
       "required_refs": [
@@ -1230,7 +1234,8 @@
         "NatureNet",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "subscribers": [
         "Admin",
@@ -1239,7 +1244,8 @@
         "NatureNet",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "must_act": [
         "refs.owner"
@@ -1255,9 +1261,19 @@
             ]
           },
           "must_act": []
+        },
+        {
+          "when_refs": {
+            "owner": [
+              "Antigravity",
+              "antigravity",
+              "agy"
+            ]
+          },
+          "must_act": []
         }
       ],
-      "must_act_note": "The owner is told. Claude Code has no agent id to DM, so work owed by Claude Code is pull-only: a Claude session reads it on its next bus check.",
+      "must_act_note": "The owner is told. Claude Code and Antigravity have no agent id to DM, so work owed by either is pull-only: a session reads it on its next bus check.",
       "required_refs": [
         "work_id",
         "owner",
@@ -1294,7 +1310,8 @@
         "NatureNet",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "subscribers": [
         "Admin",
@@ -1303,7 +1320,8 @@
         "NatureNet",
         "Content Studio",
         "OAWJ Shop",
-        "Claude Code"
+        "Claude Code",
+        "Antigravity"
       ],
       "must_act": [],
       "must_act_note": "Pull-only. Clears the chase for the same work_id.",
@@ -1320,8 +1338,8 @@
       "done_means": "outcome=done: GitHub shows what the work.owed item named, and refs.proof links it. outcome=dropped: the work will not be done, and refs.reason says why. A work.done the board cannot confirm on GitHub is listed there as a claim GitHub does not back."
     }
   },
-  "updated_at": "2026-11-25",
-  "updated_note": "NatureNet may publish site.deployed (Jim 2026-11-25 3:50 PM PT in Larry's chat: 'Yes'), answering Larry's question about adding NatureNet as a publisher; NatureNet ships naturenet.ai and the DataHub at api.naturenet.ai. rules.admin_merge added (Jim 2026-11-25 'As written, do all three'). site.deployed now requires repo and commit (Jim 2026-11-25 'Apply all three'): ten November deploys named no pull request and five came from uncommitted local files. work.owed gains optional ref brief (Jim 2026-11-25 'Yes, one click'). work.owed and work.done (Jim 2026-11-25 'Now add the owed topic to the bus'): cross-platform owed work with a done GitHub can show; the project board checks it hourly. Earlier same day: Claude Code seat (Jim 2026-11-25 'Own seat'): may publish and pulls site.pr_opened and site.deployed; on_request coverage; pull-only, never must_act.",
+  "updated_at": "2026-12-06",
+  "updated_note": "Antigravity seat (Jim 2026-12-06 'add the seat'): may publish and pulls site.pr_opened, site.deployed, work.owed and work.done; on_request coverage; pull-only, never must_act. Earlier: NatureNet may publish site.deployed (Jim 2026-11-25 3:50 PM PT in Larry's chat: 'Yes'), answering Larry's question about adding NatureNet as a publisher; NatureNet ships naturenet.ai and the DataHub at api.naturenet.ai. rules.admin_merge added (Jim 2026-11-25 'As written, do all three'). site.deployed now requires repo and commit (Jim 2026-11-25 'Apply all three'): ten November deploys named no pull request and five came from uncommitted local files. work.owed gains optional ref brief (Jim 2026-11-25 'Yes, one click'). work.owed and work.done (Jim 2026-11-25 'Now add the owed topic to the bus'): cross-platform owed work with a done GitHub can show; the project board checks it hourly. Earlier same day: Claude Code seat (Jim 2026-11-25 'Own seat'): may publish and pulls site.pr_opened and site.deployed; on_request coverage; pull-only, never must_act.",
   "agents": {
     "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
     "Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
@@ -1338,9 +1356,10 @@
     "Travel & Personal": "34ff498e-f62a-48ec-bda8-8b8ea4a62ae4",
     "Grok Bot": "bedb13fb-aecb-4e5a-840d-523a921d977a",
     "Outcome Critic": "bae28d39-cde9-4038-94e1-b3ade4b591aa",
-    "Claude Code": "claude-code-no-dm"
+    "Claude Code": "claude-code-no-dm",
+    "Antigravity": "antigravity-no-dm"
   },
-  "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code (Jim 2026-11-25 'Own seat'): Claude Code sessions on fedora; not a Cursor agent, so its value is not an agent id and it cannot be DMed. Pull-only: never put it in must_act.",
+  "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code (Jim 2026-11-25 'Own seat') and Antigravity (Jim 2026-12-06 'add the seat'): coding sessions on fedora; not Cursor agents, so their values are not agent ids and they cannot be DMed. Pull-only: never put them in must_act.",
   "coverage": {
     "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block.",
     "system_actors": [
@@ -1374,7 +1393,9 @@
       "Ops": "Admin",
       "claude": "Claude Code",
       "claude code": "Claude Code",
-      "claude-code": "Claude Code"
+      "claude-code": "Claude Code",
+      "antigravity": "Antigravity",
+      "agy": "Antigravity"
     },
     "agents": {
       "Admin": {
@@ -1461,6 +1482,12 @@
         "silent_days": 14,
         "on_request": true,
         "since": "2026-11-25",
+        "quiet_ok": "Works in sessions Jim starts; publishes only after a PR, merge or deploy it did itself."
+      },
+      "Antigravity": {
+        "silent_days": 14,
+        "on_request": true,
+        "since": "2026-12-06",
         "quiet_ok": "Works in sessions Jim starts; publishes only after a PR, merge or deploy it did itself."
       }
     },
