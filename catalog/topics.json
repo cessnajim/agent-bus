@@ -176,7 +176,7 @@
         "lane"
       ],
       "state_file": null,
-      "done_means": "Submit under standing apply-auth or Jim yes executed, or fte.park if blocked. Jim-held PASSes: prefer fte.park in the same turn (status=open, do_not_reprompt) so chase does not stall waiting for Jim. Chase proof is a later fte.submit or fte.park for the same company+source_id (or same packet_path); role-string mismatch alone must not stall. Master CV (company=master or source_id containing master) is not an application \u2014 excluded from chase stalls and submit-ready counts.",
+      "done_means": "Submit under standing apply-auth or Jim yes executed, or fte.park if blocked. Jim-held PASSes: prefer fte.park in the same turn (status=open, do_not_reprompt) so chase does not stall waiting for Jim. Chase proof is a later fte.submit or fte.park for the same company+source_id (or same packet_path); role-string mismatch alone must not stall. Master CV (company=master or source_id containing master) is not an application — excluded from chase stalls and submit-ready counts.",
       "chase": {
         "owner": "Job Search",
         "expect": [
@@ -1361,7 +1361,7 @@
   },
   "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code (Jim 2026-11-25 'Own seat') and Antigravity (Jim 2026-12-06 'add the seat'): coding sessions on fedora; not Cursor agents, so their values are not agent ids and they cannot be DMed. Pull-only: never put them in must_act.",
   "coverage": {
-    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block.",
+    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block. opportunity_driven=true (Jim 2026-12-17): the lane only publishes when a deal or call happens, so deal-event silence is not a fault. Liveness = the newest of its last bus event and its last shared context-log line (coverage.liveness_log_dirs, or $AGENT_BUS_LIVENESS_DIR). Status LIVE_NO_DEALS when liveness is within silent_days; OPPORTUNITY_QUIET (reported, never flagged, watchdog exit stays 0) when no liveness proof is readable. Optional liveness_snapshot (bus-relative json, written by bin/buscov.py snapshot-liveness on the box) is used when no log dir exists.",
     "system_actors": [
       "agent-bus-hook",
       "day-ledger",
@@ -1423,7 +1423,11 @@
       },
       "Consulting": {
         "silent_days": 5,
-        "quiet_ok": "Catalant (Mondays), TrueBridge/BTG/EVONA and expert-network calls are opportunity-driven."
+        "quiet_ok": "Catalant (Mondays), TrueBridge/BTG/EVONA and expert-network calls are opportunity-driven.",
+        "opportunity_driven": true,
+        "context_log_names": [
+          "Consulting"
+        ]
       },
       "Social Media": {
         "silent_days": 7,
@@ -1564,7 +1568,11 @@
         "owner": "Social Media",
         "sla_hours": 72
       }
-    ]
+    ],
+    "liveness_log_dirs": [
+      "/workspace/context-log"
+    ],
+    "liveness_snapshot": "state/liveness.json"
   },
   "agent_renames": {
     "date": "2026-11-01",
