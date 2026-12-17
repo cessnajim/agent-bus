@@ -730,7 +730,7 @@
       "done_means": "Submit confirm saved (packet/screenshot) + event on bus; day ledger cash path and weekly tally see it"
     },
     "youtube.published": {
-      "description": "A video or Short went PUBLIC on an Out and About with Jim (OAWJ) YouTube channel after Writing Critic PASS. Confirm public (oEmbed 200) before publishing.",
+      "description": "A video or Short went PUBLIC on an OAWJ, RNN or niche YouTube channel after Writing Critic PASS. Confirm public (oEmbed 200) before publishing.",
       "publishers": [
         "Content Studio",
         "Admin"
