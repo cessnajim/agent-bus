@@ -344,6 +344,71 @@ def bare_source_id(value) -> str:
     return re.sub(r"^[a-z_\-]+:", "", s) if s else s
 
 
+# ATS names that publishers glue in front of a posting id ("zoho-403...", "gh-898...",
+# "gh898...", "workday-4040154", "ukg-VPAID001615", "jazzhr-Az20LeguBK").
+ATS_ID_PREFIXES = (
+    "greenhouse", "smartrecruiters", "jazzhr", "workday", "ashby", "lever", "zoho",
+    "ukg", "builtin", "linkedin", "gh", "li", "wd", "jr",
+)
+
+
+def canonical_source_id(value) -> str:
+    """Posting id without its ATS prefix (Jim 2026-12-17, 'Let's do it').
+
+    'zoho-403102000053608395' -> '403102000053608395', 'ukg-VPAID001615' -> 'vpaid001615',
+    'gh8981993002' -> '8981993002', 'workday:JR361288' -> 'jr361288'. Only a known ATS
+    name is stripped, and only when what is left is at least 4 chars and has a digit,
+    so ids like 'R0006075' or 'disco-head' are left alone.
+    """
+    s = bare_source_id(value)
+    if not s:
+        return s
+    for p in sorted(ATS_ID_PREFIXES, key=len, reverse=True):
+        if not s.startswith(p) or len(s) <= len(p):
+            continue
+        rest = s[len(p):]
+        sep = rest[0] in "-_:."
+        if sep:
+            rest = rest[1:]
+        elif not rest[0].isdigit():
+            continue  # glued prefix only when the id starts with a digit
+        rest = rest.strip()
+        if len(rest) >= 4 and any(ch.isdigit() for ch in rest):
+            return rest
+    return s
+
+
+def packet_slug(value) -> str:
+    """Packet folder name, so a box path and the Fedora copy of the same packet match.
+
+    '/workspace/ws-apply-2026-12-14/packets/ziply-dir-platforms-403.../' and
+    '/home/jim/Projects/GeneralEmployment/applications/ws-apply-2026-12-14/packets/ziply-dir-platforms-403...'
+    both give 'ziply-dir-platforms-403...'. A file inside the packet (CV.pdf) is ignored.
+    Returns '' when the path has no packets/<slug> part.
+    """
+    s = norm(value)
+    if not s:
+        return ""
+    parts = [p for p in s.replace("\\", "/").split("/") if p]
+    if "packets" not in parts:
+        return ""
+    i = len(parts) - 1 - parts[::-1].index("packets")
+    if i + 1 >= len(parts):
+        return ""
+    return parts[i + 1]
+
+
+def roles_compatible(left, right) -> bool:
+    """Role fallback: same words after dropping punctuation, '&' and a trailing region ('- US')."""
+    def _r(v):
+        words = re.sub(r"[^a-z0-9]+", " ", str(v or "").casefold().replace("&", " and ")).split()
+        while len(words) > 2 and words[-1] in ("us", "usa"):
+            words.pop()
+        return " ".join(words)
+    a, b = _r(left), _r(right)
+    return bool(a) and a == b
+
+
 def chase_refs_match(left: dict, right: dict, keys: list) -> bool:
     """Match a chase trigger to a later proof event.
 
@@ -359,14 +424,31 @@ def chase_refs_match(left: dict, right: dict, keys: list) -> bool:
             return False
 
     ls, rs = left.get("source_id"), right.get("source_id")
-    if ls not in (None, "") and rs not in (None, "") and (values_match(ls, rs) or bare_source_id(ls) == bare_source_id(rs)):
+    if ls not in (None, "") and rs not in (None, "") and (
+        values_match(ls, rs)
+        or bare_source_id(ls) == bare_source_id(rs)
+        or canonical_source_id(ls) == canonical_source_id(rs)
+    ):
         return True
 
     lp, rp = left.get("packet_path"), right.get("packet_path")
-    if lp not in (None, "") and rp not in (None, "") and norm_path(lp) == norm_path(rp):
+    if lp not in (None, "") and rp not in (None, ""):
+        if norm_path(lp) == norm_path(rp):
+            return True
+        # 2026-12-17: box packet path vs Fedora packet path of the same packet.
+        lslug, rslug = packet_slug(lp), packet_slug(rp)
+        if lslug and lslug == rslug:
+            return True
+
+    if refs_match_keys(left, right, keys):
         return True
 
-    return refs_match_keys(left, right, keys)
+    # 2026-12-17: company+role fallback tolerates company prefix variants and
+    # role punctuation / trailing '- US' (only when the keys are company+role).
+    if set(keys) == {"company", "role"} and all(k in left and k in right for k in keys):
+        if companies_compatible(left.get("company"), right.get("company")) and roles_compatible(left.get("role"), right.get("role")):
+            return True
+    return False
 
 
 def event_is_after(event: dict, trigger: dict) -> bool:
@@ -766,6 +848,9 @@ def _expect_stalls(topic: str, chase: dict, events: list[dict], follow: dict, no
         # Master CV often lands with lane=fte; still not an application.
         if topic == "critic.pass" and is_master_cv_pass(refs):
             continue
+        # 2026-12-17: Jim self-submits and interview folios owe no agent submit.
+        if topic == "critic.pass" and non_agent_submit_pass_reason(ev):
+            continue
         if _trigger_cleared(ev, events, chase):
             continue
         ident = ":".join([topic] + [norm(refs.get(key)) for key in match_keys]) if match_keys else f"{topic}:{ev.get('idempotency_key') or ev.get('ts')}"
@@ -906,6 +991,36 @@ def is_master_cv_pass(refs: dict) -> bool:
     if sid not in (None, "") and "master" in norm(str(sid)):
         return True
     return False
+
+
+NON_AGENT_SUBMIT_KINDS = ("self_submit", "jim_self_submit", "interview_folio", "interview_prep", "folio")
+
+
+def non_agent_submit_pass_reason(ev: dict) -> str:
+    """Why a lane=fte critic.pass is NOT an agent submit owed fte.submit/fte.park, or ''.
+
+    Jim 2026-12-17 ('Let's do it'). Markers, first match wins:
+      1. refs.packet_kind (or refs.pass_kind) in NON_AGENT_SUBMIT_KINDS  <- preferred explicit marker
+      2. refs.self_submit true, or refs.submit_by / refs.submitted_by = 'jim'
+      3. history patterns (events published before the marker existed):
+         - interview folio: 'interview-folio', 'interview folio', 'interview-prep' or 'folio'
+           in packet_path, idempotency_key or role
+         - Jim self-submit: 'self-submit' / 'self submit' in the note
+    """
+    refs = ev.get("refs") or {}
+    kind = norm(refs.get("packet_kind") or refs.get("pass_kind") or "")
+    if kind in NON_AGENT_SUBMIT_KINDS:
+        return f"packet_kind={kind}"
+    if refs.get("self_submit") in (True, "true", "yes", "True"):
+        return "self_submit=true"
+    if norm(refs.get("submit_by") or refs.get("submitted_by") or "") in ("jim", "jim coleman"):
+        return "submit_by=jim"
+    blob = " ".join(str(x) for x in (refs.get("packet_path"), ev.get("idempotency_key"), refs.get("role")) if x).casefold()
+    if re.search(r"interview[- _]folio|interview[- _]prep|\bfolio\b", blob):
+        return "interview folio (path/key/role pattern)"
+    if re.search(r"self[- ]submit", str(ev.get("note") or "").casefold()):
+        return "Jim self-submit (note says self-submit)"
+    return ""
 
 
 def is_submit_ready_pass(refs: dict) -> bool:

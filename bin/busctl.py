@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage"""
+"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage | asks-autoclose"""
 from __future__ import annotations
 import json, sys
 from pathlib import Path
@@ -43,6 +43,11 @@ def main():
         print(path.read_text())
         return 0
 
+    if args.cmd == "asks-autoclose":
+        import asks_autoclose
+        argv = ["--queue", args.queue, "--events-dir", args.events_dir] + (["--apply"] if args.apply else []) + (["--json"] if args.json else [])
+        return asks_autoclose.main(argv)
+
     if args.cmd == "coverage":
         import buscov
         rep = buscov.build_report(ROOT, days=args.days, lookback=args.lookback)
@@ -76,6 +81,11 @@ def argparse_parser():
     p_tail = sp.add_parser("tail"); p_tail.add_argument("--topic"); p_tail.add_argument("--n", type=int, default=20)
     p_cov = sp.add_parser("coverage", help="Per-publisher liveness: last event, counts, silent flag; Critic PASS with no downstream event")
     p_cov.add_argument("--days", type=int, default=3); p_cov.add_argument("--lookback", type=int, default=7); p_cov.add_argument("--json", action="store_true")
+    p_asks = sp.add_parser("asks-autoclose", help="Close jim-asks rows whose PR merge/deploy is on the bus (dry run unless --apply; append-only)")
+    p_asks.add_argument("--queue", default="/workspace/jim-asks/queue.jsonl")
+    p_asks.add_argument("--events-dir", default=str(EVENTS))
+    p_asks.add_argument("--apply", action="store_true")
+    p_asks.add_argument("--json", action="store_true")
     sp.add_parser("stall", help="Owed next steps: WS short, Critic PASS without submit/park, open parks")
     sp.add_parser("owed", help="Alias of stall")
     return ap

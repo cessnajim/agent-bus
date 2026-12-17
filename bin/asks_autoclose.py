@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Auto-close jim-asks rows when the bus shows the PR merged or the site deployed.
+
+Jim 2026-12-17 ("Let's do it"): completed items like latah-dispatch #13 should close
+themselves in the jim-asks queue instead of drifting onto Jim's cards.
+
+  python3 bin/asks_autoclose.py --queue /workspace/jim-asks/queue.jsonl            # dry run (default)
+  python3 bin/asks_autoclose.py --queue /workspace/jim-asks/queue.jsonl --apply    # append closing rows
+  python3 bin/asks_autoclose.py --queue Q --events-dir DIR                          # bus events copied elsewhere
+
+Outcomes read from the bus (events/*.jsonl):
+  - site.deployed (a deploy is from a merged commit)
+  - work.done with refs.outcome=done (proof of a merge or commit)
+  - any event whose refs.merged is true
+A row matches an outcome when
+  (a) the outcome names the ask: refs.ask_id / refs.jim_ask_id / refs.ask_key == row id or key, or
+  (b) same repo AND same PR number. PR numbers come from github.com/<owner>/<repo>/pull/<n>,
+      'PR #n', '#n' next to a repo name, and 'pr<n>' in ids/keys. Repo names come from the
+      same places plus refs.repo. A PR number with no repo on either side never matches.
+Only rows whose latest status is open / pending / waiting* are closed. The queue is
+append-only: closing rows are appended, nothing is rewritten. Last row per id wins;
+a partial closing row is merged over the earlier rows of that id by readers that fold
+rows, and the status is what the cards check.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chase  # noqa: E402
+
+OPEN_STATES = ("open", "pending", "waiting", "waiting-essays")
+DEFAULT_QUEUE = Path("/workspace/jim-asks/queue.jsonl")
+
+PR_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", re.I)
+PR_HASH = re.compile(r"(?:\bPR\s*#?|\bpull/|#)(\d{1,5})\b", re.I)
+PR_ID = re.compile(r"(?:^|[-_])pr(\d{1,5})(?:[-_]|$)", re.I)
+REPO_WORD = re.compile(r"\b(northidaholabs|latah-dispatch|weather-brief|naturenet-site|naturenetdatahub|oawj-shop|agent-bus|trimble-x9-bridge)\b", re.I)
+
+
+def _strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _strings(v)
+    elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        yield str(obj)
+
+
+def pr_refs(obj, id_hint: str = "") -> set[tuple[str, int]]:
+    """{(repo_name, pr_number)} found in a row or event."""
+    out: set[tuple[str, int]] = set()
+    repos: set[str] = set()
+    nums: set[int] = set()
+    for s in _strings(obj):
+        for _owner, repo, n in PR_URL.findall(s):
+            out.add((repo.lower(), int(n)))
+            repos.add(repo.lower())
+        for m in REPO_WORD.findall(s):
+            repos.add(m.lower())
+    refs = obj.get("refs") if isinstance(obj, dict) else None
+    if isinstance(refs, dict) and refs.get("repo"):
+        repos.add(str(refs["repo"]).split("/")[-1].lower())
+    if isinstance(refs, dict) and refs.get("pr") not in (None, ""):
+        p = str(refs["pr"]).strip()
+        if p.isdigit():
+            nums.add(int(p))
+    for s in _strings(obj):
+        if PR_URL.search(s):
+            continue
+        for n in PR_HASH.findall(s):
+            nums.add(int(n))
+    for n in PR_ID.findall(id_hint or ""):
+        nums.add(int(n))
+    if len(repos) == 1:
+        repo = next(iter(repos))
+        for n in nums:
+            out.add((repo, n))
+    elif nums and repos:
+        # several repos named: only trust explicit URL pairs (already added)
+        pass
+    return out
+
+
+def read_queue(path: Path) -> list[dict]:
+    rows = []
+    for line in path.read_text().splitlines():
+        if line.strip():
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(r, dict):
+                rows.append(r)
+    return rows
+
+
+def latest_rows(rows: list[dict]) -> dict[str, dict]:
+    """Fold rows by id/key; later rows override earlier fields (partial updates)."""
+    folded: dict[str, dict] = {}
+    idfield: dict[str, str] = {}
+    for r in rows:
+        if r.get("id"):
+            i, f = str(r["id"]), "id"
+        elif r.get("key"):
+            i, f = str(r["key"]), "key"
+        else:
+            continue
+        folded[i] = {**folded.get(i, {}), **r}
+        idfield.setdefault(i, f)
+        folded[i]["_idfield"] = idfield[i]
+    return folded
+
+
+def is_open(row: dict) -> bool:
+    st = str(row.get("status") or "").strip().lower()
+    head = re.split(r"[:\s]", st, maxsplit=1)[0]
+    return head in OPEN_STATES or head.startswith("waiting")
+
+
+def load_events(events_dir: Path) -> list[dict]:
+    out = []
+    for f in sorted(events_dir.glob("*.jsonl")):
+        out.extend(chase.read_jsonl(f))
+    return out
+
+
+def outcomes(events: list[dict]) -> list[dict]:
+    out = []
+    for e in events:
+        refs = e.get("refs") or {}
+        t = e.get("topic")
+        if t == "site.deployed":
+            out.append(e)
+        elif t == "work.done" and str(refs.get("outcome", "done")).lower() == "done":
+            out.append(e)
+        elif refs.get("merged") in (True, "true", "yes"):
+            out.append(e)
+    return out
+
+
+def ask_ids_named(e: dict) -> set[str]:
+    refs = e.get("refs") or {}
+    ids = set()
+    for k in ("ask_id", "jim_ask_id", "ask_key", "jim_ask_key"):
+        v = refs.get(k)
+        if v:
+            ids.update(x.strip() for x in str(v).split(",") if x.strip())
+    return ids
+
+
+def plan(queue_rows: list[dict], events: list[dict]) -> list[dict]:
+    folded = latest_rows(queue_rows)
+    outs = outcomes(events)
+    plans = []
+    for i, row in folded.items():
+        if not is_open(row):
+            continue
+        want = pr_refs(row, i)
+        for e in outs:
+            why = None
+            if i in ask_ids_named(e):
+                why = f"linked ask id {i}"
+            else:
+                hit = want & pr_refs(e, str(e.get("idempotency_key") or ""))
+                if hit:
+                    repo, n = sorted(hit)[0]
+                    why = f"{repo} PR #{n}"
+            if why:
+                plans.append({"id": i, "idfield": row.get("_idfield", "id"), "why": why,
+                              "topic": e.get("topic"), "bus_key": e.get("idempotency_key"), "bus_ts": e.get("ts"),
+                              "ask": str(row.get("ask") or row.get("q") or "")[:100]})
+                break
+    return plans
+
+
+def closing_row(p: dict, now: datetime) -> dict:
+    return {
+        p["idfield"]: p["id"],
+        "ts": now.isoformat(timespec="seconds"),
+        "status": f"closed: auto-closed on bus {p['topic']} ({p['why']})",
+        "closed_by": "agent-bus asks-autoclose",
+        "closed_at": now.isoformat(timespec="seconds"),
+        "bus_topic": p["topic"],
+        "bus_key": p["bus_key"],
+        "bus_ts": p["bus_ts"],
+    }
+
+
+def append_rows(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    with open(path, "a", encoding="utf-8") as fh:
+        # keep line boundaries if the file does not end with a newline
+        with open(path, "rb") as rd:
+            rd.seek(0, os.SEEK_END)
+            if rd.tell() > 0:
+                rd.seek(-1, os.SEEK_END)
+                if rd.read(1) != b"\n":
+                    data = "\n" + data
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--queue", default=str(DEFAULT_QUEUE))
+    ap.add_argument("--events-dir", default=str(chase.bus_root() / "events"))
+    ap.add_argument("--apply", action="store_true", help="append closing rows (default: dry run)")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    q = Path(a.queue).expanduser()
+    if not q.exists():
+        print(json.dumps({"status": "queue_missing", "queue": str(q)}))
+        return 0 if not a.apply else 1
+    rows = read_queue(q)
+    plans = plan(rows, load_events(Path(a.events_dir).expanduser()))
+    now = datetime.now().astimezone()
+    result = {"mode": "apply" if a.apply else "dry-run", "queue": str(q), "would_close": plans}
+    if a.apply and plans:
+        append_rows(q, [closing_row(p, now) for p in plans])
+        result["appended"] = len(plans)
+    if a.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"asks-autoclose {result['mode']}: {len(plans)} row(s) {'closed' if a.apply else 'would close'} in {q}")
+        for p in plans:
+            print(f"  - {p['id']}: {p['why']} via {p['topic']} {p['bus_key']} ({p['bus_ts']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -135,7 +135,7 @@ RETURN k.agent AS agent, k.urgent AS urgent, toInteger((datetime().epochSeconds 
 ORDER BY days_waiting DESC;
 
 // name: agents_silent
-// desc: Agents with no real bus event for longer than their catalog silent_days (or --param days=N)
+// desc: Agents with no real bus event for longer than their catalog silent_days (or --param days=N); opportunity-driven lanes (Consulting) are never flagged: deal events are not liveness (Jim 2026-12-17)
 // params: days=0
 MATCH (a:Agent {kind:'agent'})
 OPTIONAL MATCH (a)-[:PUBLISHED]->(e:Event) WHERE e.test = false
@@ -144,7 +144,9 @@ WITH a, events, last, CASE WHEN $days > 0 THEN $days ELSE coalesce(a.silent_days
      CASE WHEN last IS NULL THEN null ELSE round((datetime().epochSeconds - last)/86400.0, 1) END AS days_silent
 RETURN a.name AS agent, events, days_silent, allowed_days,
        (last IS NULL OR days_silent > allowed_days) AND NOT coalesce(date(a.snooze_until) >= date(), false)
-       AND NOT coalesce(a.exempt, false) AND NOT coalesce(a.on_request, false) AS flagged,
+       AND NOT coalesce(a.exempt, false) AND NOT coalesce(a.on_request, false)
+       AND NOT coalesce(a.opportunity_driven, false) AS flagged,
+       coalesce(a.opportunity_driven, false) AS opportunity_driven,
        a.snooze_until AS snoozed_until, left(coalesce(a.quiet_ok,''),50) AS quiet_ok
 ORDER BY flagged DESC, days_silent DESC;
 

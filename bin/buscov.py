@@ -82,7 +82,76 @@ def _age_days(last: datetime, now: datetime, weekdays_only: bool) -> int:
     return n
 
 
-def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int) -> list[dict]:
+LIVENESS_LINE = re.compile(r"^-\s*(?:[^,]*,\s*)?([A-Za-z][A-Za-z &]*?)\s*(?:\([^)]*\))?\s*:")
+
+
+def _log_day(path: Path):
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.md", path.name)
+    return date.fromisoformat(m.group(1)) if m else None
+
+
+def context_log_liveness(catalog: dict, root: Path) -> dict:
+    """agent -> {'date': 'YYYY-MM-DD', 'source': ...} from shared context-log lines.
+
+    Liveness is separate from deal events (Jim 2026-12-17): a lane that logs its
+    hourly sweep in /workspace/context-log/YYYY-MM-DD.md is alive even when no
+    deal event reaches the bus. Reads coverage.liveness_log_dirs (env
+    AGENT_BUS_LIVENESS_DIR overrides, ':'-separated). When no log dir is readable
+    (the bus host has no /workspace), falls back to coverage.liveness_snapshot,
+    a json {agent: 'YYYY-MM-DD'} written by `buscov.py snapshot-liveness` where
+    the logs live. Line shape: '- <time>, <Agent>[ (watch)]: ...'.
+    """
+    cov = catalog.get("coverage", {})
+    agents_cfg = cov.get("agents", {})
+    name_to_agent: dict[str, str] = {}
+    for agent, cfg in agents_cfg.items():
+        for n in [agent] + list(cfg.get("context_log_names") or []):
+            name_to_agent[_key(n)] = agent
+    for alias, canon in (cov.get("actor_aliases") or {}).items():
+        name_to_agent.setdefault(_key(alias), canon)
+    env = __import__("os").environ.get("AGENT_BUS_LIVENESS_DIR", "").strip()
+    dirs = [Path(d).expanduser() for d in (env.split(":") if env else cov.get("liveness_log_dirs") or [])]
+    out: dict[str, dict] = {}
+    readable = False
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        readable = True
+        for f in sorted(d.glob("*.md")):
+            day = _log_day(f)
+            if not day:
+                continue
+            try:
+                lines = f.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                m = LIVENESS_LINE.match(line.strip())
+                if not m:
+                    continue
+                agent = name_to_agent.get(_key(m.group(1)))
+                if not agent:
+                    continue
+                prev = out.get(agent)
+                if prev is None or day.isoformat() > prev["date"]:
+                    out[agent] = {"date": day.isoformat(), "source": f"context-log {f.name}"}
+    if not readable:
+        snap = cov.get("liveness_snapshot")
+        sp = (root / snap) if snap else None
+        if sp and sp.exists():
+            try:
+                data = json.loads(sp.read_text())
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            for agent, val in (data.get("agents") or data).items() if isinstance(data, dict) else []:
+                if isinstance(val, dict):
+                    val = val.get("date")
+                if isinstance(val, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val[:10]):
+                    out[canonical_actor(agent, catalog)] = {"date": val[:10], "source": f"liveness snapshot {snap}"}
+    return out
+
+
+def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int, liveness: dict | None = None) -> list[dict]:
     cov = catalog.get("coverage", {})
     agents_cfg = cov.get("agents", {})
     system = set(cov.get("system_actors", []))
@@ -90,6 +159,7 @@ def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int) -> l
     by_actor: dict[str, list[dict]] = {}
     for e in evs:
         by_actor.setdefault(canonical_actor(e.get("actor"), catalog), []).append(e)
+    liveness = liveness or {}
     published_topics: dict[str, set] = {}
     for topic, meta in catalog.get("topics", {}).items():
         if topic == "bus.test":
@@ -117,6 +187,10 @@ def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int) -> l
         else:
             age = None
         snooze = cfg.get("snooze_until")
+        live = liveness.get(name) if cfg.get("opportunity_driven") else None
+        live_age = None
+        if live:
+            live_age = _age_days(datetime.fromisoformat(live["date"]).replace(tzinfo=chase.BUS_TZ), now, wd)
         if cfg.get("exempt"):
             status = "EXEMPT"
         elif cfg.get("on_request"):
@@ -129,6 +203,12 @@ def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int) -> l
             status = "SILENT"
         else:
             status = "OK"
+        # Opportunity-driven lanes (Jim 2026-12-17): deal events are not liveness.
+        if cfg.get("opportunity_driven") and status in ("SILENT", "NEVER"):
+            if live_age is not None and live_age <= thr:
+                status = "LIVE_NO_DEALS"
+            else:
+                status = "OPPORTUNITY_QUIET"
         rows.append({
             "agent": name,
             "topics": sorted(published_topics.get(name, [])),
@@ -141,6 +221,9 @@ def agent_rows(catalog: dict, events: list[dict], now: datetime, days: int) -> l
             "events_total": len(mine),
             "status": status,
             "quiet_ok": cfg.get("quiet_ok"),
+            **({"opportunity_driven": True, "liveness_date": live["date"] if live else None,
+                "liveness_source": live["source"] if live else None, "liveness_age_days": live_age}
+               if cfg.get("opportunity_driven") else {}),
         })
     return rows
 
@@ -197,7 +280,8 @@ def build_report(root: Path | None = None, now: datetime | None = None, days: in
     now = now or chase.bus_now()
     catalog = json.loads((root / "catalog" / "topics.json").read_text())
     events = load_all_events(root / "events")
-    rows = agent_rows(catalog, events, now, days)
+    liveness = context_log_liveness(catalog, root)
+    rows = agent_rows(catalog, events, now, days, liveness)
     missing = missing_downstream(catalog, events, now, max(lookback, days))
     flags = [r for r in rows if r["status"] in ("SILENT", "NEVER")]
     return {
