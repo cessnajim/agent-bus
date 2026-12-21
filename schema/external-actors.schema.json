@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentBusExternalActors",
+  "description": "Pull-only CLI seats on agent-bus. No Grok Bot agent id, never DMed, excluded from silent-agent flags.",
+  "type": "object",
+  "required": ["actors"],
+  "properties": {
+    "note": { "type": "string" },
+    "actors": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "seat",
+          "kind",
+          "pull_only",
+          "never_dm",
+          "grok_bot_agent_id",
+          "silent_exempt",
+          "aliases"
+        ],
+        "properties": {
+          "seat": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["cli"] },
+          "pull_only": { "const": true },
+          "never_dm": { "const": true },
+          "grok_bot_agent_id": { "type": "null" },
+          "silent_exempt": { "const": true },
+          "aliases": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "minItems": 1
+          },
+          "rules_file": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

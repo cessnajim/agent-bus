@@ -28,7 +28,8 @@ STATE_DIR = Path("~/.local/share/agent-graph").expanduser()
 JOB_TOPICS = {"fte.submit", "fte.reject", "fte.park", "fte.hold_cleared"}
 APP_STATUS = {"fte.submit": "submitted", "fte.reject": "rejected", "fte.park": "parked", "fte.hold_cleared": "hold_cleared"}
 ROSTER = ["Admin", "Job Search", "Writing Critic", "Unemployment", "Travel & Personal", "Books", "Consulting",
-          "Social Media", "Content Studio", "OAWJ Shop", "Ops", "North Idaho Labs", "NatureNet", "Markets", "Jim"]
+          "Social Media", "Content Studio", "OAWJ Shop", "Ops", "North Idaho Labs", "NatureNet", "Markets", "Jim",
+          "Claude Code", "Antigravity", "Grok CLI"]
 KNOWN_IDS = {"Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd", "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
              "Writing Critic": "80f6148a-faf0-4d35-96b5-d9047389209a", "Unemployment": "b31aa760-294c-437c-82fe-9be43ebeff0c",
              "Consulting": "dd0ab463-c048-4751-87c7-68b6f041d6d9"}  # v8: catalog "agents" holds the full map
@@ -38,15 +39,24 @@ def _akey(n):
     return re.sub(r"[^a-z0-9]+", "", str(n).casefold())
 
 
-def canon_actor(aliases, name):
+def canon_actor(aliases, name, catalog=None):
     """v8 (2026-11-01): old agent names (FTE Apply, Investment, Sales...) resolve to the new roster,
-    case/punctuation-insensitive like bin/buscov.py."""
+    case/punctuation-insensitive like bin/buscov.py. External CLI slugs (claude-code, grok-cli) resolve
+    to the canonical seat so owed work is not split."""
     if not name:
         return name
     k = _akey(name)
     for a, v in aliases.items():
         if _akey(a) == k:
             return v
+    catalog = catalog or {}
+    for slug, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        seat = meta.get("seat") or slug
+        keys = {_akey(slug), _akey(seat), *(_akey(a) for a in (meta.get("aliases") or []))}
+        if k in keys:
+            return seat
     return name
 
 
@@ -92,7 +102,7 @@ def is_master(refs):
     return c in ("master", "masters") or "master" in str(refs.get("source_id", "")).lower() or refs.get("lane") == "master"
 
 
-def read_events(aliases):
+def read_events(aliases, catalog=None):
     rows = []
     for f in sorted((ROOT / "events").glob("*.jsonl")):
         for n, line in enumerate(f.read_text().splitlines(), 1):
@@ -106,7 +116,7 @@ def read_events(aliases):
                 continue
             refs = e.get("refs") or {}
             ts = parse_ts(e.get("ts"))
-            actor = canon_actor(aliases, e.get("actor")) or "unknown"
+            actor = canon_actor(aliases, e.get("actor"), catalog=catalog) or "unknown"
             topic = e.get("topic") or "unknown"
             rows.append({
                 "uid": h(topic, e.get("idempotency_key"), e.get("ts")),
@@ -200,10 +210,17 @@ def load(tx_run, rows, catalog, asks):
     # Catalog: topics, agents, wiring
     topics = catalog.get("topics", {})
     cov = (catalog.get("coverage") or {}).get("agents", {})
+    ext_by_seat = {}
+    for slug, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
+        if isinstance(meta, dict) and meta.get("seat"):
+            ext_by_seat[meta["seat"]] = meta
     for name in set(ROSTER) | set(cov) | set((catalog.get("agents") or {})):
         a = cov.get(name, {})
-        run("MERGE (a:Agent {name:$n}) SET a.agent_id=$id, a.silent_days=$sd, a.quiet_ok=$q, a.weekdays_only=$w, a.snooze_until=$sn, a.exempt=$ex, a.on_request=$orq, a.opportunity_driven=$od, a.system=false",
-            ex=bool(a.get("exempt")), orq=bool(a.get("on_request")), od=bool(a.get("opportunity_driven")), n=name, id=(catalog.get("agents") or {}).get(name) or KNOWN_IDS.get(name), sd=a.get("silent_days"), q=a.get("quiet_ok"), w=a.get("weekdays_only"), sn=a.get("snooze_until"))
+        ext = ext_by_seat.get(name) or {}
+        agent_id = None if ext else ((catalog.get("agents") or {}).get(name) or KNOWN_IDS.get(name))
+        run("MERGE (a:Agent {name:$n}) SET a.agent_id=$id, a.silent_days=$sd, a.quiet_ok=$q, a.weekdays_only=$w, a.snooze_until=$sn, a.exempt=$ex, a.on_request=$orq, a.opportunity_driven=$od, a.system=false, a.external=$ext, a.pull_only=$po, a.never_dm=$nd",
+            ex=bool(a.get("exempt")), orq=bool(a.get("on_request") or ext.get("silent_exempt")), od=bool(a.get("opportunity_driven")), n=name, id=agent_id, sd=a.get("silent_days"), q=a.get("quiet_ok"), w=a.get("weekdays_only"), sn=a.get("snooze_until"),
+            ext=bool(ext), po=bool(ext.get("pull_only")), nd=bool(ext.get("never_dm")))
     for name in (catalog.get("coverage") or {}).get("system_actors", []):
         run("MERGE (a:Agent {name:$n}) SET a.system=true", n=name)
     run("MATCH (:Agent)-[r:SUBSCRIBES|CAN_PUBLISH]->(:Topic) DELETE r")
@@ -355,7 +372,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX)
     catalog = json.loads((ROOT / "catalog/topics.json").read_text())
     aliases = (catalog.get("coverage") or {}).get("actor_aliases", {})
-    rows = read_events(aliases)
+    rows = read_events(aliases, catalog=catalog)
     learn_role_sids(rows)
     asks = []
     p = Path(args.asks).expanduser()

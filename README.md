@@ -24,7 +24,7 @@ Set `AGENT_BUS_ROOT` on the machine that hosts the board. Agent skills must call
 ## Mandate
 1. Only topics in `catalog/topics.json` (owner adds topics; no mid-turn invention).
 2. Publish is part of **done** for catalog side effects.
-3. Subscribers **pull** (`busctl` / `agent-bus state|today|tail|stall`) before treating chat as truth.
+3. Subscribers **pull** (`busctl` / `agent-bus state|today|tail|stall|inbox`) before treating chat as truth.
 4. After publish, DM only the agents in stdout `must_act` (best-effort). Everyone else on `subscribers` pulls the bus on its own runs.
 5. Primary runs **chase** when the next catalogued step does not show up. Proof is the next bus event.
 
@@ -47,6 +47,8 @@ export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$PWD}"
 "$AGENT_BUS_ROOT/bin/agent-bus" topics
 "$AGENT_BUS_ROOT/bin/agent-bus" state ws          # also: parks, owed, catalant, ge, adobe, shop
 "$AGENT_BUS_ROOT/bin/agent-bus" stall             # alias: owed
+"$AGENT_BUS_ROOT/bin/agent-bus" inbox --actor claude-code
+"$AGENT_BUS_ROOT/bin/agent-bus" ack --actor claude-code
 "$AGENT_BUS_ROOT/bin/agent-bus" today --topic fte.submit
 # submitted=N is the absolute count for the date. The second submit of the day is submitted=2.
 "$AGENT_BUS_ROOT/bin/publish.py" --topic fte.submit --actor "FTE Apply" --key '...' \
@@ -69,13 +71,14 @@ Starter/generic topics live in `catalog/topics.example.json`.
 | Path | Role |
 |---|---|
 | `bin/publish.py` | Append event + update state snapshot |
-| `bin/busctl.py` | Read topics / state / today / tail / stall |
+| `bin/busctl.py` | Read topics / state / today / tail / stall / inbox / ack |
 | `bin/chase.py` | Stall detection and absolute `submitted` floor |
 | `bin/agent-bus` | Thin portable CLI wrapper |
 | `catalog/topics.json` | Live catalog (deployment) |
 | `catalog/topics.example.json` | Generic starter |
 | `events/` | Daily jsonl (gitignored runtime) |
 | `state/` | Hot snapshots (gitignored runtime) |
+| `state/cursors/` | Per-actor inbox cursors (gitignored runtime) |
 | `schema/` | Event JSON Schema |
 | `viz/` | Optional live dashboard |
 | `docs/skills/` | Copy-paste skill templates |

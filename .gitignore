@@ -1,6 +1,7 @@
 # Runtime (local bus data — may include emails, packet paths)
 events/
 state/
+# Per-actor inbox cursors live under state/cursors/ (covered by state/)
 .publish.lock
 
 # Python

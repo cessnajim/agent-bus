@@ -15,7 +15,7 @@ import chase  # noqa: E402
 
 CAT = json.loads((ROOT / "catalog" / "topics.json").read_text())
 T = CAT["topics"]
-SEATS = ["Admin", "Grok Bot", "North Idaho Labs", "NatureNet", "Content Studio", "OAWJ Shop", "Claude Code", "Antigravity"]
+SEATS = ["Admin", "Grok Bot", "North Idaho Labs", "NatureNet", "Content Studio", "OAWJ Shop", "Claude Code", "Antigravity", "Grok CLI"]
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=chase.BUS_TZ)
 
 
@@ -67,6 +67,10 @@ class WhoIsTold(unittest.TestCase):
 
     def test_claude_code_is_never_a_dm(self):
         for name in ("Claude Code", "claude", "claude-code", "Claude code"):
+            self.assertEqual(self.told(name), [], name)
+
+    def test_external_cli_owners_are_never_a_dm(self):
+        for name in ("Antigravity", "antigravity", "agy", "Grok CLI", "grok-cli", "grok cli"):
             self.assertEqual(self.told(name), [], name)
 
     def test_an_agent_is_not_told_about_work_it_gave_itself(self):

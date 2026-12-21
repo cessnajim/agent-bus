@@ -21,7 +21,7 @@ cp catalog/topics.example.json catalog/topics.json
 
 ## 3. Init runtime dirs (gitignored)
 ```bash
-mkdir -p events state
+mkdir -p events state state/cursors
 test -f state/parks.json || printf '%s\n' '{"parks":{}}' > state/parks.json
 ```
 
