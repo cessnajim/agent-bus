@@ -12,6 +12,7 @@
 ## What stays local (gitignored)
 - `events/*.jsonl` — daily audit log (may contain packet paths, emails)
 - `state/*.json` — hot snapshots
+- `state/cursors/*.json` — per-actor inbox cursors
 - `.publish.lock`, `.env`
 
 ## Framework vs deployment

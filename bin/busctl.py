@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage | asks-autoclose"""
+"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage | asks-autoclose | inbox | ack"""
 from __future__ import annotations
 import json, sys
 from pathlib import Path
@@ -58,6 +58,22 @@ def main():
         print(json.dumps(chase.build_stall_report(ROOT), indent=2, ensure_ascii=False))
         return 0
 
+    if args.cmd == "inbox":
+        import inbox
+        argv = ["--actor", args.actor] + (["--json"] if args.json else [])
+        return inbox.inbox_main(argv)
+
+    if args.cmd == "ack":
+        import inbox
+        argv = ["--actor", args.actor] + (["--json"] if args.json else [])
+        if getattr(args, "ts", None):
+            argv += ["--ts", args.ts]
+        if getattr(args, "topic", None):
+            argv += ["--topic", args.topic]
+        if getattr(args, "key", None):
+            argv += ["--key", args.key]
+        return inbox.ack_main(argv)
+
     # "today" = the America/Los_Angeles calendar day. Legacy events were filed
     # by Eastern date with -04:00 offsets; events_for_bus_day normalizes them.
     day = getattr(args, "day", None) or chase.bus_now().date().isoformat()
@@ -88,6 +104,15 @@ def argparse_parser():
     p_asks.add_argument("--json", action="store_true")
     sp.add_parser("stall", help="Owed next steps: WS short, Critic PASS without submit/park, open parks")
     sp.add_parser("owed", help="Alias of stall")
+    p_inbox = sp.add_parser("inbox", help="Unseen subscribed events plus open work.owed / chase.owed for one actor")
+    p_inbox.add_argument("--actor", required=True)
+    p_inbox.add_argument("--json", action="store_true")
+    p_ack = sp.add_parser("ack", help="Advance one actor's inbox cursor in state/cursors/<actor>.json")
+    p_ack.add_argument("--actor", required=True)
+    p_ack.add_argument("--json", action="store_true")
+    p_ack.add_argument("--ts", help="Ack through the event with this ts")
+    p_ack.add_argument("--topic", help="With --key or --ts, pin the cursor to this topic")
+    p_ack.add_argument("--key", help="Ack through the event with this idempotency key")
     return ap
 
 if __name__ == "__main__":

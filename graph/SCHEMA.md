@@ -15,7 +15,7 @@ A Neo4j 5 Community graph derived **only** from the agent bus (`events/*.jsonl`,
 | Label | Key | From | Main properties |
 |---|---|---|---|
 | `Event` | `uid` = sha1(topic, idempotency_key, ts)[:20] | every bus line | topic, domain, key, ts, epoch, day (file date), occurred_at, actor (canonical), raw_actor, note, test, backfill, lane, company, role, status, refs_json, delta_json, file, line |
-| `Agent` | `name` | actors, catalog publishers/subscribers/must_act, coverage block, asks | kind (`agent`/`system`/`flow`), agent_id, silent_days, quiet_ok, weekdays_only |
+| `Agent` | `name` | actors, catalog publishers/subscribers/must_act, coverage block, asks, external_actors | kind (`agent`/`system`/`flow`), agent_id, silent_days, quiet_ok, weekdays_only, external, pull_only, never_dm |
 | `Topic` | `name` | catalog topics + any topic seen on the bus | in_catalog, domain, description, required_refs, state_file |
 | `Day` | `date` | event file names | |
 | `Company` | `name` | refs.company on FTE + critic.pass events | |

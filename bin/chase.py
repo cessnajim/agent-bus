@@ -84,7 +84,32 @@ def canonical_name(name, catalog: dict | None = None) -> str:
         idx[_alias_key(n)] = n
     for alias, canon in (cov.get("actor_aliases", {}) or {}).items():
         idx[_alias_key(alias)] = canon
+    for slug, meta in ((cat.get("external_actors") or {}).get("actors") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        seat = meta.get("seat") or slug
+        idx[_alias_key(slug)] = seat
+        idx[_alias_key(seat)] = seat
+        for alias in meta.get("aliases") or []:
+            idx[_alias_key(alias)] = seat
     return idx.get(_alias_key(s), s)
+
+
+def never_dm_seats(catalog: dict | None = None) -> set[str]:
+    """Seats that must never appear on a DM / must_act list (external CLI actors)."""
+    cat = catalog if catalog is not None else _load_catalog_for_aliases()
+    seats: set[str] = set()
+    for slug, meta in ((cat.get("external_actors") or {}).get("actors") or {}).items():
+        if isinstance(meta, dict) and meta.get("never_dm", True):
+            seats.add(str(meta.get("seat") or slug))
+        elif isinstance(meta, str):
+            seats.add(meta)
+    for name, aid in (cat.get("agents") or {}).items():
+        if isinstance(aid, str) and aid.endswith("-no-dm"):
+            seats.add(name)
+        if aid in (None, "") and name in seats:
+            seats.add(name)
+    return seats
 
 
 def resolve_must_act(meta: dict, refs: dict | None, actor: str | None = None, catalog: dict | None = None) -> list[str]:
@@ -112,7 +137,7 @@ def resolve_must_act(meta: dict, refs: dict | None, actor: str | None = None, ca
             val = refs.get(name[5:])
             name = str(val).strip() if val not in (None, "") else ""
         name = canonical_name(name, cat) if name else name
-        if name and name != actor_c and name not in out:
+        if name and name != actor_c and name not in out and name not in never_dm_seats(cat):
             out.append(name)
     return out
 

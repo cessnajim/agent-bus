@@ -38,6 +38,14 @@ def actor_index(catalog: dict) -> dict:
         idx[_key(n)] = n
     for alias, canon in cov.get("actor_aliases", {}).items():
         idx[_key(alias)] = canon
+    for slug, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        seat = meta.get("seat") or slug
+        idx[_key(slug)] = seat
+        idx[_key(seat)] = seat
+        for alias in meta.get("aliases") or []:
+            idx[_key(alias)] = seat
     return idx
 
 
