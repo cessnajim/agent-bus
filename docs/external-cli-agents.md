@@ -6,67 +6,71 @@ Catalog: `external_actors` in `catalog/topics.json`. Canonical seats stay `Claud
 
 ## Pull and ack
 
+Use a direct path. Do not rely on `export AGENT_BUS_ROOT` persisting across later Bash calls.
+
 ```bash
-export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$HOME/Projects/agent-bus}"
-"$AGENT_BUS_ROOT/bin/busctl.py" inbox --actor claude-code --json
-"$AGENT_BUS_ROOT/bin/busctl.py" ack --actor claude-code --json
+~/Projects/agent-bus/bin/busctl.py inbox --actor claude-code --ack --json
 ```
 
-`inbox` returns unseen events on that seat's subscribed topics since its cursor, plus open `work.owed` and `chase.owed` items assigned to it. `ack` writes `state/cursors/<slug>.json` (runtime, gitignored with `state/`). The first `inbox` with no cursor file treats every matching event as unseen.
+`inbox` returns a `watermark` for the last event actually shown, then `counts`, `work_owed`, and `chase_owed`, then unseen events on that seat's subscribed topics. `--ack` advances `state/cursors/<slug>.json` to that watermark in the same step. Bare `ack` is refused: it used to jump to the latest bus event and could drop work that arrived after the inbox read.
 
-`--actor` accepts the slug or the seat (`claude-code` or `Claude Code`, `grok-cli` or `Grok CLI`).
+`--actor` accepts the slug or the seat (`claude-code` or `Claude Code`, `grok-cli` or `Grok CLI`). Unknown actors exit non-zero.
 
-## Proposed startup/finish rules (draft)
+The first `inbox` with no cursor file shows a recent window (last 3 days, at most 50 events) so a new CLI session is not drowned in history. `--all` opts into the full log. `--limit` and `--compact` bound the payload further.
 
-Paste one block into the matching Fedora rules file after Jim reviews it. Do not apply these from this repo.
+Main session only: a subagent must not ack the main actor's cursor.
+
+## Proposed startup rules
+
+Paste one block into the matching Fedora rules file after Jim reviews it. Do not apply these from this repo. Host dotfiles are not modified here.
 
 ### `~/.claude/CLAUDE.md` (`--actor claude-code`)
 
 ```
-## Agent bus (startup / finish)
+## Agent bus (startup)
 
-The shared board is AGENT_BUS_ROOT (default $HOME/Projects/agent-bus). This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:
-  export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$HOME/Projects/agent-bus}"
-  "$AGENT_BUS_ROOT/bin/busctl.py" inbox --actor claude-code --json
-Read events, work_owed, and chase_owed. Open work.owed assigned to Claude Code is yours to pick up or to tell Jim about.
+  ~/Projects/agent-bus/bin/busctl.py inbox --actor claude-code --ack --json
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.pr_opened
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.deployed
+Read counts, work_owed, chase_owed, then events. Open work.owed assigned to Claude Code: tell Jim; start only on his yes.
 
-On finish: after a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor claude-code. Then:
-  "$AGENT_BUS_ROOT/bin/busctl.py" ack --actor claude-code --json
-Ack even when you published nothing, so the next session only sees new events. Do not edit the catalog. Do not commit events/ or state/.
+After a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor claude-code. Do not double-publish site.deployed if a deploy script already published it. Do not edit the catalog. Do not commit events/ or state/.
 ```
 
 ### `~/.gemini/AGENTS.md` (`--actor antigravity`)
 
 ```
-## Agent bus (startup / finish)
+## Agent bus (startup)
 
-The shared board is AGENT_BUS_ROOT (default $HOME/Projects/agent-bus). This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:
-  export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$HOME/Projects/agent-bus}"
-  "$AGENT_BUS_ROOT/bin/busctl.py" inbox --actor antigravity --json
-Read events, work_owed, and chase_owed. Open work.owed assigned to Antigravity is yours to pick up or to tell Jim about.
+  ~/Projects/agent-bus/bin/busctl.py inbox --actor antigravity --ack --json
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.pr_opened
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.deployed
+Read counts, work_owed, chase_owed, then events. Open work.owed assigned to Antigravity: tell Jim; start only on his yes.
 
-On finish: after a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor antigravity. Then:
-  "$AGENT_BUS_ROOT/bin/busctl.py" ack --actor antigravity --json
-Ack even when you published nothing, so the next session only sees new events. Do not edit the catalog. Do not commit events/ or state/.
+After a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor antigravity. Do not double-publish site.deployed if a deploy script already published it. Do not edit the catalog. Do not commit events/ or state/.
 ```
 
 ### `~/.grok/AGENTS.md` (`--actor grok-cli`)
 
 ```
-## Agent bus (startup / finish)
+## Agent bus (startup)
 
-The shared board is AGENT_BUS_ROOT (default $HOME/Projects/agent-bus). This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:
-  export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$HOME/Projects/agent-bus}"
-  "$AGENT_BUS_ROOT/bin/busctl.py" inbox --actor grok-cli --json
-Read events, work_owed, and chase_owed. Open work.owed assigned to Grok CLI is yours to pick up or to tell Jim about.
+  ~/Projects/agent-bus/bin/busctl.py inbox --actor grok-cli --ack --json
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.pr_opened
+  ~/Projects/agent-bus/bin/busctl.py tail --topic site.deployed
+Read counts, work_owed, chase_owed, then events. Open work.owed assigned to Grok CLI: tell Jim; start only on his yes.
 
-On finish: after a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor grok-cli. Then:
-  "$AGENT_BUS_ROOT/bin/busctl.py" ack --actor grok-cli --json
-Ack even when you published nothing, so the next session only sees new events. Do not edit the catalog. Do not commit events/ or state/.
+After a real side effect you did yourself (site.pr_opened, site.deployed, work.owed, or work.done), publish that catalog topic with --actor grok-cli. Do not double-publish site.deployed if a deploy script already published it. Do not edit the catalog. Do not commit events/ or state/.
 ```

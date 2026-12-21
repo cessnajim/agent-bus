@@ -47,8 +47,8 @@ export AGENT_BUS_ROOT="${AGENT_BUS_ROOT:-$PWD}"
 "$AGENT_BUS_ROOT/bin/agent-bus" topics
 "$AGENT_BUS_ROOT/bin/agent-bus" state ws          # also: parks, owed, catalant, ge, adobe, shop
 "$AGENT_BUS_ROOT/bin/agent-bus" stall             # alias: owed
-"$AGENT_BUS_ROOT/bin/agent-bus" inbox --actor claude-code
-"$AGENT_BUS_ROOT/bin/agent-bus" ack --actor claude-code
+"$AGENT_BUS_ROOT/bin/agent-bus" inbox --actor claude-code --ack
+"$AGENT_BUS_ROOT/bin/agent-bus" ack --actor claude-code --watermark '<token from inbox>'
 "$AGENT_BUS_ROOT/bin/agent-bus" today --topic fte.submit
 # submitted=N is the absolute count for the date. The second submit of the day is submitted=2.
 "$AGENT_BUS_ROOT/bin/publish.py" --topic fte.submit --actor "FTE Apply" --key '...' \
@@ -79,6 +79,7 @@ Starter/generic topics live in `catalog/topics.example.json`.
 | `events/` | Daily jsonl (gitignored runtime) |
 | `state/` | Hot snapshots (gitignored runtime) |
 | `state/cursors/` | Per-actor inbox cursors (gitignored runtime) |
+| `docs/backup.md` | Opt-in nightly rsync of gitignored `events/` and `state/` |
 | `schema/` | Event JSON Schema |
 | `viz/` | Optional live dashboard |
 | `docs/skills/` | Copy-paste skill templates |

@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly agent-bus backup of gitignored events/ and state/
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

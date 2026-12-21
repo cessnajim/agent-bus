@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly rsync of agent-bus events/ and state/ (opt-in)
+
+[Service]
+Type=oneshot
+Environment=AGENT_BUS_ROOT=%h/Projects/agent-bus
+Environment=DEST=/mnt/shared1/backups/agent-bus
+ExecStart=/usr/bin/env bash -lc '"$AGENT_BUS_ROOT/bin/backup-bus.sh" "$DEST"'
+Nice=10

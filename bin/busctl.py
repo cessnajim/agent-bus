@@ -61,17 +61,31 @@ def main():
     if args.cmd == "inbox":
         import inbox
         argv = ["--actor", args.actor] + (["--json"] if args.json else [])
+        if getattr(args, "ack", False):
+            argv.append("--ack")
+        if getattr(args, "limit", None) is not None:
+            argv += ["--limit", str(args.limit)]
+        if getattr(args, "all", False):
+            argv.append("--all")
+        if getattr(args, "compact", False):
+            argv.append("--compact")
+        if getattr(args, "since_days", None) is not None:
+            argv += ["--since-days", str(args.since_days)]
         return inbox.inbox_main(argv)
 
     if args.cmd == "ack":
         import inbox
         argv = ["--actor", args.actor] + (["--json"] if args.json else [])
+        if getattr(args, "watermark", None):
+            argv += ["--watermark", args.watermark]
         if getattr(args, "ts", None):
             argv += ["--ts", args.ts]
         if getattr(args, "topic", None):
             argv += ["--topic", args.topic]
         if getattr(args, "key", None):
             argv += ["--key", args.key]
+        if getattr(args, "force", False):
+            argv.append("--force")
         return inbox.ack_main(argv)
 
     # "today" = the America/Los_Angeles calendar day. Legacy events were filed
@@ -107,12 +121,19 @@ def argparse_parser():
     p_inbox = sp.add_parser("inbox", help="Unseen subscribed events plus open work.owed / chase.owed for one actor")
     p_inbox.add_argument("--actor", required=True)
     p_inbox.add_argument("--json", action="store_true")
-    p_ack = sp.add_parser("ack", help="Advance one actor's inbox cursor in state/cursors/<actor>.json")
+    p_inbox.add_argument("--ack", action="store_true", help="Ack at the shown watermark after reading")
+    p_inbox.add_argument("--limit", type=int, help="Cap the number of events returned")
+    p_inbox.add_argument("--all", action="store_true", help="On first run, include the full history")
+    p_inbox.add_argument("--compact", action="store_true", help="Return compact event rows")
+    p_inbox.add_argument("--since-days", type=int, help="First-run window in days (default 3)")
+    p_ack = sp.add_parser("ack", help="Advance one actor's inbox cursor to an inbox watermark")
     p_ack.add_argument("--actor", required=True)
     p_ack.add_argument("--json", action="store_true")
+    p_ack.add_argument("--watermark", help="Ack through the watermark token returned by inbox")
     p_ack.add_argument("--ts", help="Ack through the event with this ts")
     p_ack.add_argument("--topic", help="With --key or --ts, pin the cursor to this topic")
     p_ack.add_argument("--key", help="Ack through the event with this idempotency key")
+    p_ack.add_argument("--force", action="store_true", help="Allow backwards cursor movement, or recover by acking the bus tail")
     return ap
 
 if __name__ == "__main__":
