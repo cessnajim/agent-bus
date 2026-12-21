@@ -32,13 +32,19 @@ class InboxAck(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         return json.loads(p.stdout)
 
-    def busctl(self, *args):
+    def busctl(self, *args, check=True):
         p = subprocess.run(
             [sys.executable, str(ROOT / "bin" / "busctl.py"), *args],
             capture_output=True, text=True, env=self.env, cwd=self.root,
         )
-        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        return json.loads(p.stdout)
+        if check:
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            return json.loads(p.stdout)
+        return p
+
+    def ack_shown(self, actor):
+        got = self.busctl("inbox", "--actor", actor, "--json")
+        return self.busctl("ack", "--actor", actor, "--watermark", got["watermark"], "--json")
 
     def test_inbox_without_cursor_returns_subscribed_events(self):
         self.publish("--topic", "work.owed", "--actor", "Grok Bot", "--key", "w-1",
@@ -54,6 +60,8 @@ class InboxAck(unittest.TestCase):
         self.assertIn("work.owed", topics)
         self.assertNotIn("fte.submit", topics)
         self.assertEqual([w["work_id"] for w in got["work_owed"]], ["w-1"])
+        self.assertTrue(got["watermark"])
+        self.assertNotEqual(got["watermark"], "empty")
 
     def test_ack_creates_cursor_and_hides_seen_events(self):
         self.publish("--topic", "work.owed", "--actor", "Grok Bot", "--key", "w-2",
@@ -61,7 +69,7 @@ class InboxAck(unittest.TestCase):
                      "--ref", "done=pr_merged", "--ref", "pr=https://github.com/o/r/pull/2")
         first = self.busctl("inbox", "--actor", "Claude Code")
         self.assertEqual(first["counts"]["events"], 1)
-        acked = self.busctl("ack", "--actor", "claude-code", "--json")
+        acked = self.busctl("ack", "--actor", "claude-code", "--watermark", first["watermark"], "--json")
         self.assertEqual(acked["status"], "acked")
         self.assertTrue(acked["created"])
         path = self.root / "state" / "cursors" / "claude-code.json"
@@ -75,7 +83,9 @@ class InboxAck(unittest.TestCase):
         self.assertEqual([w["work_id"] for w in second["work_owed"]], ["w-2"])
 
     def test_ack_without_prior_cursor_on_empty_bus(self):
-        acked = self.busctl("ack", "--actor", "antigravity")
+        first = self.busctl("inbox", "--actor", "antigravity")
+        self.assertEqual(first["watermark"], "empty")
+        acked = self.busctl("ack", "--actor", "antigravity", "--watermark", first["watermark"])
         self.assertEqual(acked["actor"], "Antigravity")
         self.assertTrue((self.root / "state" / "cursors" / "antigravity.json").exists())
         self.assertIsNone(acked["cursor"]["last_key"])
@@ -83,7 +93,7 @@ class InboxAck(unittest.TestCase):
     def test_alias_shares_cursor_with_seat(self):
         self.publish("--topic", "site.pr_opened", "--actor", "Claude Code", "--key", "pr-1",
                      "--ref", "site=example.com", "--ref", "pr=https://github.com/o/r/pull/1")
-        self.busctl("ack", "--actor", "Claude Code")
+        self.ack_shown("Claude Code")
         got = self.busctl("inbox", "--actor", "claude-code")
         self.assertEqual(got["counts"]["events"], 0)
         self.assertEqual(got["cursor"]["slug"], "claude-code")
@@ -91,7 +101,7 @@ class InboxAck(unittest.TestCase):
     def test_new_event_after_ack_is_unseen(self):
         self.publish("--topic", "work.done", "--actor", "Claude Code", "--key", "d-1",
                      "--ref", "work_id=old", "--ref", "owner=Claude Code", "--ref", "outcome=done")
-        self.busctl("ack", "--actor", "claude-code")
+        self.ack_shown("claude-code")
         self.publish("--topic", "work.owed", "--actor", "Grok Bot", "--key", "w-3",
                      "--ref", "work_id=w-3", "--ref", "owner=Claude Code", "--ref", "repo=o/r",
                      "--ref", "done=file_committed", "--ref", "path=a.md")
@@ -161,13 +171,15 @@ class InboxAck(unittest.TestCase):
         self.assertEqual([e["idempotency_key"] for e in got["events"]], ["k2"])
 
     def test_ack_is_atomic_replace(self):
-        self.busctl("ack", "--actor", "grok-cli")
+        first_inbox = self.busctl("inbox", "--actor", "grok-cli")
+        self.busctl("ack", "--actor", "grok-cli", "--watermark", first_inbox["watermark"])
         path = self.root / "state" / "cursors" / "grok-cli.json"
         first = path.read_text()
         self.publish("--topic", "work.owed", "--actor", "Grok CLI", "--key", "g1",
                      "--ref", "work_id=g1", "--ref", "owner=Grok CLI", "--ref", "repo=o/r",
                      "--ref", "done=file_committed", "--ref", "path=g.md")
-        self.busctl("ack", "--actor", "Grok CLI")
+        shown = self.busctl("inbox", "--actor", "Grok CLI")
+        self.busctl("ack", "--actor", "Grok CLI", "--watermark", shown["watermark"])
         second = json.loads(path.read_text())
         self.assertEqual(second["last_key"], "g1")
         self.assertNotEqual(first, path.read_text())

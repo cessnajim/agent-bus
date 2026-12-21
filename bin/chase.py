@@ -538,10 +538,17 @@ def chase_match_from_refs(refs: dict) -> dict:
     return match
 
 
+def owed_row_active(row: dict | None) -> bool:
+    """True when a chase.owed snapshot row is still owed (open, nudged, ...)."""
+    if not isinstance(row, dict):
+        return False
+    return str(row.get("status") or "open").strip().casefold() != "cleared"
+
+
 def proof_clears_owed(row: dict, event: dict) -> bool:
     if not isinstance(row, dict):
         return False
-    if row.get("status") not in (None, "open"):
+    if not owed_row_active(row):
         return False
     expect = split_expect(row.get("expect"), row.get("owed_topic"))
     if event.get("topic") not in expect:
@@ -583,7 +590,7 @@ def apply_owed_row(cur: dict, refs: dict, event: dict, key: str, actor: str) -> 
             "key": key,
             "actor": actor,
         }
-    cur["open_count"] = sum(1 for row in owed_map.values() if row.get("status") == "open")
+    cur["open_count"] = sum(1 for row in owed_map.values() if owed_row_active(row))
 
 
 def apply_parks_row(cur: dict, refs: dict, event: dict, key: str, actor: str) -> None:
@@ -725,7 +732,7 @@ def _effective_submitted(events: list[dict], today: str, ws: dict) -> int:
 def _last_nudge_ts(stall_id: str, owed: dict, events: list[dict]):
     ts = None
     row = (owed.get("owed") or {}).get(stall_id)
-    if isinstance(row, dict) and row.get("status") == "open":
+    if isinstance(row, dict) and owed_row_active(row):
         ts = row.get("updated_at")
     for ev in events:
         if ev.get("topic") != "chase.owed":
@@ -911,7 +918,7 @@ def _manual_owed_stalls(owed: dict, events: list[dict], stalls: list[dict], foll
     seen = {row["stall_id"] for row in stalls}
     extra = []
     for stall_id, row in (owed.get("owed") or {}).items():
-        if not isinstance(row, dict) or row.get("status") != "open":
+        if not owed_row_active(row):
             continue
         if stall_id in seen:
             continue
@@ -990,6 +997,67 @@ def detect_stalls(catalog: dict, events: list[dict], states: dict, now: datetime
     }
 
 
+def load_all_event_rows(events_dir: Path) -> list[dict]:
+    rows: list[dict] = []
+    if not events_dir.exists():
+        return rows
+    for path in sorted(events_dir.glob("*.jsonl")):
+        rows.extend(read_jsonl(path))
+    return rows
+
+
+def merge_work_owed_history(recent: list[dict], events_dir: Path) -> list[dict]:
+    """Keep the lookback window for most stalls, but fold work.owed/work.done
+    from the full log so open items older than lookback_days still chase.
+    """
+    seen = {
+        (ev.get("ts"), ev.get("topic"), ev.get("idempotency_key"))
+        for ev in recent
+    }
+    merged = list(recent)
+    for ev in load_all_event_rows(events_dir):
+        if ev.get("topic") not in ("work.owed", "work.done"):
+            continue
+        key = (ev.get("ts"), ev.get("topic"), ev.get("idempotency_key"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(ev)
+    return merged
+
+
+def sweep_proven_owed(root: Path, events: list[dict] | None = None) -> list[str]:
+    """Clear stuck owed.json rows (including nudged) whose proof is already on the bus."""
+    path = root / "state" / "owed.json"
+    if not path.exists():
+        return []
+    owed = _read_json(path)
+    owed_map = owed.get("owed") if isinstance(owed.get("owed"), dict) else {}
+    if not owed_map:
+        return []
+    if events is None:
+        events = order_events(load_all_event_rows(root / "events"))
+    else:
+        events = order_events(events) if events and "_seq" not in events[0] else events
+    cleared: list[str] = []
+    for stall_id, row in list(owed_map.items()):
+        if not owed_row_active(row):
+            owed_map.pop(stall_id, None)
+            cleared.append(str(stall_id))
+            continue
+        for ev in events:
+            if proof_clears_owed(row, ev):
+                owed_map.pop(stall_id, None)
+                cleared.append(str(stall_id))
+                break
+    if cleared:
+        owed["owed"] = owed_map
+        owed["open_count"] = sum(1 for row in owed_map.values() if owed_row_active(row))
+        owed["updated_at"] = bus_now().isoformat(timespec="seconds")
+        path.write_text(json.dumps(owed, indent=2, ensure_ascii=False) + "\n")
+    return cleared
+
+
 def build_stall_report(root: Path | None = None, now: datetime | None = None) -> dict:
     root = root or bus_root()
     now = now or bus_now()
@@ -997,7 +1065,9 @@ def build_stall_report(root: Path | None = None, now: datetime | None = None) ->
     catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() else {"topics": {}}
     follow = catalog.get("follow_through") or {}
     lookback = int_or_none(follow.get("lookback_days")) or 2
-    events = load_recent_events(root / "events", now, lookback)
+    events_dir = root / "events"
+    events = merge_work_owed_history(load_recent_events(events_dir, now, lookback), events_dir)
+    sweep_proven_owed(root, events)
     state_dir = root / "state"
     states = {
         "ws": _read_json(state_dir / "ws.json"),

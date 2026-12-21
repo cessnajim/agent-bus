@@ -45,7 +45,7 @@ The chase: when an item has waited a day (1,440 minutes) with no `work.done`, th
 
 The project board checks GitHub every hour. It closes an item when GitHub shows what the item named: the merged pull request, or the file on the branch. Saying the work is done does not close it.
 
-A `work.done` must carry `work_id`, `owner` and `outcome`.
+A `work.done` must carry `work_id`, `owner` and `outcome`. `outcome` must be `done` or `dropped`. Optional `ask_id` names the jim-asks row this claim closes.
 
 - `outcome=done` means GitHub shows what the item named. Put the link in `proof`.
 - `outcome=dropped` means the work will not be done. Say why in `reason`.

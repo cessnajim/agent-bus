@@ -125,11 +125,20 @@ def main() -> int:
     missing = [r for r in meta.get("required_refs", []) if r not in refs]
     if missing:
         raise SystemExit(f"missing required refs: {', '.join(missing)}")
+    enums = meta.get("ref_enums") or {}
+    for key, allowed in enums.items():
+        if key not in refs:
+            continue
+        value = str(refs.get(key))
+        allowed_s = [str(v) for v in allowed]
+        if value not in allowed_s:
+            raise SystemExit(
+                f"invalid {key}={value!r} for {args.topic}; allowed: {', '.join(allowed_s)}"
+            )
 
-    now = chase.bus_now()
     event = {
         "topic": args.topic,
-        "ts": now.isoformat(timespec="seconds"),
+        "ts": None,
         "idempotency_key": args.key,
         "actor": args.actor,
         "refs": refs,
@@ -139,8 +148,6 @@ def main() -> int:
         event["note"] = args.note
 
     EVENTS.mkdir(parents=True, exist_ok=True)
-    day = now.date().isoformat()
-    path = EVENTS / f"{day}.jsonl"
     state_name = meta.get("state_file")
     state_path = (STATE / f"{state_name}.json") if state_name else None
     submitted_floor = None
@@ -155,6 +162,12 @@ def main() -> int:
     with LOCK.open("a") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
         try:
+            # Stamp ts only after the lock is held so event order matches
+            # lock acquisition order, including across a PT midnight boundary.
+            now = chase.bus_now()
+            event["ts"] = now.isoformat(timespec="seconds")
+            day = now.date().isoformat()
+            path = EVENTS / f"{day}.jsonl"
             prior = load_day_events(path)
             for prev in prior:
                 if prev.get("idempotency_key") == args.key and prev.get("topic") == args.topic:

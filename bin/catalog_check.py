@@ -118,6 +118,17 @@ def findings(catalog: dict) -> list[str]:
                 if seat in told or alias in told:
                     out.append(f"{slug}: work.owed owner={alias!r} still DMs {told}")
 
+    deployed = topics.get("site.deployed") or {}
+    if deployed and "ask_id" not in (deployed.get("optional_refs") or []):
+        out.append("site.deployed: optional_refs must include ask_id")
+    done = topics.get("work.done") or {}
+    if done:
+        if "ask_id" not in (done.get("optional_refs") or []):
+            out.append("work.done: optional_refs must include ask_id")
+        enums = (done.get("ref_enums") or {}).get("outcome") or []
+        if list(enums) != ["done", "dropped"]:
+            out.append("work.done: ref_enums.outcome must be ['done', 'dropped']")
+
     return out
 
 
