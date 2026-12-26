@@ -210,6 +210,12 @@ def sign_stripe_style(secret: str, raw_body: bytes, timestamp: int | None = None
     return f"t={ts},v1={sig}"
 
 
+def sign_github_style(secret: str, raw_body: bytes) -> str:
+    """Compute GitHub-style HMAC-SHA256 signature header: 'sha256=<hex>'."""
+    sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return f"sha256={sig}"
+
+
 def _default_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int = 120) -> tuple[int, str]:
     try:
         proc = subprocess.run(
@@ -277,8 +283,13 @@ def deliver_to_seat(
             sig_secret = os.environ.get(sig_env, "").strip()
             if sig_secret:
                 raw_body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                sig_header = str(seat_cfg.get("signature_header", "X-Webhook-Signature")).strip()
-                headers[sig_header] = sign_stripe_style(sig_secret, raw_body)
+                sig_mode = str(seat_cfg.get("signature_mode", "stripe")).strip().lower()
+                if sig_mode == "github":
+                    sig_header = str(seat_cfg.get("signature_header", "X-Hub-Signature-256")).strip()
+                    headers[sig_header] = sign_github_style(sig_secret, raw_body)
+                else:
+                    sig_header = str(seat_cfg.get("signature_header", "X-Webhook-Signature")).strip()
+                    headers[sig_header] = sign_stripe_style(sig_secret, raw_body)
         st, body = http_post(url, headers, payload, int(seat_cfg.get("timeout", 20)))
         if 200 <= st < 300:
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="delivered", detail=f"HTTP {st}")

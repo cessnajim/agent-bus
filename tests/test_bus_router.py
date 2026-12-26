@@ -240,6 +240,35 @@ class BusRouterTests(unittest.TestCase):
         raw = json.dumps(seen[0][1], separators=(",", ":"), sort_keys=True).encode("utf-8")
         self.assertEqual(sig_val, bus_router.sign_stripe_style("whsec_test123", raw, timestamp=ts))
 
+    def test_webhook_github_style_hmac_signature(self) -> None:
+        self.config["seats"]["Grok Bot"]["signature_env"] = "TEST_HMAC_SECRET"
+        self.config["seats"]["Grok Bot"]["signature_mode"] = "github"
+        self.config["seats"]["Grok Bot"]["signature_header"] = "X-Hub-Signature-256"
+        _append_event(
+            self.root,
+            "2026-12-26",
+            {
+                "topic": "work.owed",
+                "actor": "Antigravity",
+                "idempotency_key": "sig-gh-1",
+                "refs": {"work_id": "sig-gh-1", "owner": "Grok Bot"},
+                "note": "Signed GitHub-style push",
+            },
+        )
+        seen: list[tuple] = []
+
+        def fake_post(url, headers, payload, timeout):
+            seen.append((headers, payload))
+            return 200, "ok"
+
+        with mock.patch.dict("os.environ", {"TEST_HMAC_SECRET": "whsec_gh123"}):
+            res = bus_router.route_pending(self.root, self.config, dry_run=False, now_epoch=5000.0, http_post=fake_post)
+        self.assertEqual([r.status for r in res], ["delivered"])
+        sig_val = seen[0][0]["X-Hub-Signature-256"]
+        self.assertRegex(sig_val, r"^sha256=[0-9a-f]{64}$")
+        raw = json.dumps(seen[0][1], separators=(",", ":"), sort_keys=True).encode("utf-8")
+        self.assertEqual(sig_val, bus_router.sign_github_style("whsec_gh123", raw))
+
 
 if __name__ == "__main__":
     unittest.main()
