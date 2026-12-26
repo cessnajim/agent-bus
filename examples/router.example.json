@@ -15,7 +15,8 @@
       "adapter": "webhook",
       "agent_id": "bedb13fb-aecb-4e5a-840d-523a921d977a",
       "url_env": "GROK_BOT_WEBHOOK_URL",
-      "bearer_env": "GROK_BOT_WEBHOOK_TOKEN",
+      "signature_env": "GROK_BOT_WEBHOOK_SECRET",
+      "signature_header": "X-Webhook-Signature",
       "timeout": 20
     },
     "Antigravity": {

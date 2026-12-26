@@ -211,6 +211,35 @@ class BusRouterTests(unittest.TestCase):
         res = bus_router.route_pending(self.root, self.config, dry_run=False)
         self.assertEqual(res, [])
 
+    def test_webhook_stripe_style_hmac_signature(self) -> None:
+        self.config["seats"]["Grok Bot"]["signature_env"] = "TEST_HMAC_SECRET"
+        self.config["seats"]["Grok Bot"]["signature_header"] = "X-Webhook-Signature"
+        _append_event(
+            self.root,
+            "2026-12-26",
+            {
+                "topic": "work.owed",
+                "actor": "Antigravity",
+                "idempotency_key": "sig-1",
+                "refs": {"work_id": "sig-1", "owner": "Grok Bot"},
+                "note": "Signed push",
+            },
+        )
+        seen: list[tuple] = []
+
+        def fake_post(url, headers, payload, timeout):
+            seen.append((headers, payload))
+            return 200, "ok"
+
+        with mock.patch.dict("os.environ", {"TEST_HMAC_SECRET": "whsec_test123"}):
+            res = bus_router.route_pending(self.root, self.config, dry_run=False, now_epoch=4000.0, http_post=fake_post)
+        self.assertEqual([r.status for r in res], ["delivered"])
+        sig_val = seen[0][0]["X-Webhook-Signature"]
+        self.assertRegex(sig_val, r"^t=\d+,v1=[0-9a-f]{64}$")
+        ts = int(sig_val.split(",")[0].split("=")[1])
+        raw = json.dumps(seen[0][1], separators=(",", ":"), sort_keys=True).encode("utf-8")
+        self.assertEqual(sig_val, bus_router.sign_stripe_style("whsec_test123", raw, timestamp=ts))
+
 
 if __name__ == "__main__":
     unittest.main()

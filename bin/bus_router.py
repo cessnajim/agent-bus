@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -189,7 +191,7 @@ class DeliveryResult:
 
 
 def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> tuple[int, str]:
-    data = json.dumps(payload).encode("utf-8")
+    data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -198,6 +200,14 @@ def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any
         return int(exc.code), exc.read().decode("utf-8", "replace")[:400]
     except OSError as exc:
         return 0, str(exc)
+
+
+def sign_stripe_style(secret: str, raw_body: bytes, timestamp: int | None = None) -> str:
+    """Compute Stripe-style HMAC-SHA256 signature header: 't=<unix>,v1=<hex>'."""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    msg = f"{ts}.".encode("utf-8") + raw_body
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
 
 
 def _default_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int = 120) -> tuple[int, str]:
@@ -262,6 +272,13 @@ def deliver_to_seat(
             "prompt": prompt,
             "event": {k: v for k, v in event.items() if not k.startswith("_")},
         }
+        sig_env = str(seat_cfg.get("signature_env", "")).strip()
+        if sig_env:
+            sig_secret = os.environ.get(sig_env, "").strip()
+            if sig_secret:
+                raw_body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                sig_header = str(seat_cfg.get("signature_header", "X-Webhook-Signature")).strip()
+                headers[sig_header] = sign_stripe_style(sig_secret, raw_body)
         st, body = http_post(url, headers, payload, int(seat_cfg.get("timeout", 20)))
         if 200 <= st < 300:
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="delivered", detail=f"HTTP {st}")
