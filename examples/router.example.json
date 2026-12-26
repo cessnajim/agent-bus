@@ -8,7 +8,9 @@
     "cessnajim/agent-bus": "~/Projects/agent-bus"
   },
   "topic_routes": {
-    "alert.*": ["Grok Bot"]
+    "alert.*": [
+      "Grok Bot"
+    ]
   },
   "seats": {
     "Grok Bot": {
@@ -35,7 +37,14 @@
         "--max-turns",
         "8"
       ],
-      "timeout": 180
+      "timeout": 180,
+      "adapters": [
+        "herdr_pane",
+        "cli_oneshot"
+      ],
+      "herdr_agents": [
+        "claude"
+      ]
     },
     "Grok CLI": {
       "adapter": "cli_oneshot",
@@ -44,7 +53,156 @@
         "-p",
         "{prompt}"
       ],
-      "timeout": 180
+      "timeout": 180,
+      "adapters": [
+        "herdr_pane",
+        "cli_oneshot"
+      ],
+      "herdr_agents": [
+        "grok"
+      ]
+    },
+    "Admin": {
+      "adapter": "webhook",
+      "agent_id": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "North Idaho Labs": {
+      "adapter": "webhook",
+      "agent_id": "cd904b26-f530-418d-bffc-39c46a0451e5",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "north-idaho-labs"
+      ]
+    },
+    "NatureNet": {
+      "adapter": "webhook",
+      "agent_id": "cea6bba3-83ef-460d-98b4-b81f565c2026",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "Content Studio": {
+      "adapter": "webhook",
+      "agent_id": "5d55b9e2-f9a6-45b0-8371-5254e17eb025",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "content-studio"
+      ]
+    },
+    "OAWJ Shop": {
+      "adapter": "webhook",
+      "agent_id": "9c5fcb12-9a8e-42f3-b619-c7ccb804e3fd",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "oawj-shop"
+      ]
+    },
+    "Consulting": {
+      "adapter": "webhook",
+      "agent_id": "dd0ab463-c048-4751-87c7-68b6f041d6d9",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "Job Search": {
+      "adapter": "webhook",
+      "agent_id": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "job-search"
+      ]
+    },
+    "Books": {
+      "adapter": "webhook",
+      "agent_id": "c8c41a30-3468-484b-8e16-ed184224e00d",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "Unemployment": {
+      "adapter": "webhook",
+      "agent_id": "b31aa760-294c-437c-82fe-9be43ebeff0c",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "Social Media": {
+      "adapter": "webhook",
+      "agent_id": "0b44ceee-7329-4bd0-9c7f-2288abdd0782",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "social-media"
+      ]
+    },
+    "Travel & Personal": {
+      "adapter": "webhook",
+      "agent_id": "34ff498e-f62a-48ec-bda8-8b8ea4a62ae4",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "travel-personal"
+      ]
+    },
+    "Markets": {
+      "adapter": "webhook",
+      "agent_id": "bc706fe2-1f93-40f5-83a5-81659f154d1d",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ]
+    },
+    "Writing Critic": {
+      "adapter": "webhook",
+      "agent_id": "80f6148a-faf0-4d35-96b5-d9047389209a",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "writing-critic"
+      ]
+    },
+    "Outcome Critic": {
+      "adapter": "webhook",
+      "agent_id": "bae28d39-cde9-4038-94e1-b3ade4b591aa",
+      "relay_via": "Grok Bot",
+      "topics": [
+        "work.owed"
+      ],
+      "aliases": [
+        "outcome-critic"
+      ]
     }
+  },
+  "retry": {
+    "max_attempts": 4,
+    "base_delay_seconds": 60,
+    "max_delay_seconds": 3600,
+    "max_entries": 200
   }
 }

@@ -1364,6 +1364,37 @@
       },
       "state_file": null,
       "done_means": "outcome=done: GitHub shows what the work.owed item named, and refs.proof links it. outcome=dropped: the work will not be done, and refs.reason says why. outcome must be done or dropped. Optional ask_id names the jim-asks row this claim closes. A work.done the board cannot confirm on GitHub is listed there as a claim GitHub does not back."
+    },
+    "alert.router_delivery_failed": {
+      "description": "Agent-bus router could not deliver an event through any configured adapter. One alert per event and seat.",
+      "publishers": [
+        "bus-router",
+        "Admin"
+      ],
+      "subscribers": [
+        "Admin",
+        "Grok Bot"
+      ],
+      "must_act": [],
+      "must_act_note": "Router pushes this alert to Grok Bot through topic_routes. Never emitted for failures of Grok Bot or seats relayed through its webhook.",
+      "required_refs": [
+        "event_key",
+        "seat",
+        "attempts",
+        "status"
+      ],
+      "optional_refs": [
+        "hop"
+      ],
+      "ref_enums": {
+        "status": [
+          "retrying",
+          "dead_letter",
+          "resolved"
+        ]
+      },
+      "state_file": null,
+      "done_means": "The failed delivery is recorded in state/router/failed.json and is retried or retained as a dead letter."
     }
   },
   "updated_at": "2026-12-21",
@@ -1395,7 +1426,8 @@
       "agent-bus-hook",
       "day-ledger",
       "Jim",
-      "Grok Bot"
+      "Grok Bot",
+      "bus-router"
     ],
     "actor_aliases": {
       "fte-apply": "Job Search",

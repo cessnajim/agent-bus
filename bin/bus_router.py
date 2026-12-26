@@ -27,7 +27,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -121,13 +121,38 @@ def _norm_seat(name: str) -> str:
     return " ".join(name.strip().lower().split())
 
 
+EXCLUDED_SEATS = {
+    "ops", "bc44de8b-c063-4a99-96b3-a3dbc64ef963",
+    "moms health", "mom's health", "dads health", "dad's health",
+}
+ALERT_TOPIC = "alert.router_delivery_failed"
+LARRY_ID = "bedb13fb-aecb-4e5a-840d-523a921d977a"
+
+
+def _identities(seat: str, cfg: dict[str, Any]) -> set[str]:
+    ids = {_norm_seat(seat)}
+    if cfg.get("agent_id"):
+        ids.add(_norm_seat(str(cfg["agent_id"])))
+    for alias in cfg.get("aliases") or []:
+        ids.add(_norm_seat(str(alias)))
+    if seat == "Grok Bot":
+        ids.add("larry")
+    return ids
+
+
 def resolve_targets(event: dict[str, Any], config: dict[str, Any]) -> list[str]:
     """Determine which configured seats should be woken for this event."""
     topic = str(event.get("topic", "")).strip()
     actor = _norm_seat(str(event.get("actor", "")))
     refs = event.get("refs") or {}
     seats_cfg = config.get("seats") or {}
-    seat_by_norm = {_norm_seat(k): k for k in seats_cfg}
+    seat_by_norm = {}
+    for k, cfg in seats_cfg.items():
+        for alias in cfg.get("aliases") or []:
+            seat_by_norm.setdefault(_norm_seat(str(alias)), k)
+        if cfg.get("relay_via") and cfg.get("agent_id"):
+            seat_by_norm.setdefault(_norm_seat(str(cfg["agent_id"])), k)
+    seat_by_norm.update({_norm_seat(k): k for k in seats_cfg})
 
     raw_targets: list[str] = []
     if topic == "work.owed":
@@ -143,11 +168,20 @@ def resolve_targets(event: dict[str, Any], config: dict[str, Any]) -> list[str]:
 
     resolved: list[str] = []
     for t in raw_targets:
+        if _norm_seat(t) in EXCLUDED_SEATS:
+            continue
         canon = seat_by_norm.get(_norm_seat(t))
-        if not canon:
+        if not canon or _norm_seat(canon) in EXCLUDED_SEATS:
+            continue
+        cfg = seats_cfg[canon]
+        if _norm_seat(str(cfg.get("agent_id") or "")) in EXCLUDED_SEATS:
+            continue
+        if cfg.get("topics") and topic not in cfg["topics"]:
             continue
         # Never wake the seat that published the event (prevent self-loops).
-        if _norm_seat(canon) == actor:
+        if actor in _identities(canon, cfg):
+            continue
+        if topic == ALERT_TOPIC and cfg.get("relay_via"):
             continue
         if canon not in resolved:
             resolved.append(canon)
@@ -188,6 +222,8 @@ class DeliveryResult:
     adapter: str
     status: str  # dry_run | delivered | skipped_dupe | skipped_rate | skipped_hop | error
     detail: str = ""
+    adapter_trace: list[dict[str, Any]] = field(default_factory=list)
+    uncertain: bool = False
 
 
 def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> tuple[int, str]:
@@ -232,7 +268,7 @@ def _default_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, ti
         return 1, str(exc)
 
 
-def deliver_to_seat(
+def _deliver_one(
     event: dict[str, Any],
     seat: str,
     seat_cfg: dict[str, Any],
@@ -278,6 +314,12 @@ def deliver_to_seat(
             "prompt": prompt,
             "event": {k: v for k, v in event.items() if not k.startswith("_")},
         }
+        if seat_cfg.get("relay_via"):
+            payload.update({
+                "target_agent_id": seat_cfg.get("agent_id"),
+                "relay_via": seat_cfg["relay_via"],
+                "refs": dict(refs),
+            })
         sig_env = str(seat_cfg.get("signature_env", "")).strip()
         if sig_env:
             sig_secret = os.environ.get(sig_env, "").strip()
@@ -334,7 +376,360 @@ def deliver_to_seat(
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="delivered", detail=out or "exit 0")
         return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail=f"exit {rc}: {out}")
 
+    if adapter in ("herdr_pane", "herdr"):
+        return _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd)
+
     return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail=f"unknown adapter: {adapter!r}")
+
+
+def _herdr_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int = 10) -> tuple[int, str]:
+    """Herdr discovery returns JSON larger than the legacy 400-character command output."""
+    env = os.environ.copy()
+    for k in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_PANE_ID"):
+        env.pop(k, None)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, input=stdin_text, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+    except FileNotFoundError:
+        return 127, "herdr executable not found"
+    except subprocess.TimeoutExpired:
+        return 124, "herdr command timed out"
+    except OSError as exc:
+        return 1, str(exc)
+    if p.returncode:
+        return p.returncode, ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
+    return 0, (p.stdout or "").strip()
+
+
+def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
+    """Reject retained/suspended agents when the foreground process is a shell or another app."""
+    for proc in info.get("foreground_processes") or []:
+        if not isinstance(proc, dict):
+            continue
+        argv = [str(a) for a in (proc.get("argv") or [])]
+        candidates = [str(proc.get("name") or "")]
+        if argv:
+            candidates.append(argv[0])
+            if Path(argv[0]).name in ("node", "bun", "deno") and len(argv) > 1:
+                candidates.append(argv[1])
+        pid = proc.get("pid")
+        if isinstance(pid, int):
+            try:
+                candidates.append(os.readlink(f"/proc/{pid}/exe"))
+            except OSError:
+                pass
+        for c in candidates:
+            name = Path(c).name.lower()
+            if kind == "claude":
+                if name in ("claude", "claude-code") or "/claude/versions/" in c or "/@anthropic-ai/claude-code/" in c:
+                    return True
+            elif kind == "grok":
+                if name in ("grok", "grok-cli", "grok-build", "agent-host") or name.startswith("agent-host-"):
+                    return True
+                if name == "agent" and "/.grok/" in c:
+                    return True
+            elif name == kind:
+                return True
+    return False
+
+
+def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd) -> "DeliveryResult":
+    key = str(event.get("idempotency_key", ""))
+
+    def result(status, detail, uncertain=False):
+        return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status=status,
+                              detail=detail, uncertain=uncertain)
+
+    kinds = seat_cfg.get("herdr_agents") or {"Claude Code": ["claude"], "Grok CLI": ["grok"]}.get(seat, [])
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    kinds = [str(k).lower() for k in kinds]
+    if not kinds:
+        return result("unavailable", "no Herdr agent kind configured")
+
+    runner = _herdr_run_cmd if run_cmd is _default_run_cmd else run_cmd
+    binary = str(Path(str(seat_cfg.get("herdr_bin") or "~/.local/bin/herdr")).expanduser())
+
+    def query(*args):
+        rc, out = runner([binary, *args], None, None, 10)
+        if rc:
+            raise RuntimeError(f"herdr {' '.join(args[:4])} exited {rc}")
+        data = json.loads(out)
+        if not isinstance(data, dict) or data.get("error"):
+            raise ValueError("invalid Herdr response")
+        return data
+
+    refs = event.get("refs") or {}
+    repo = str(refs.get("repo") or "")
+    wanted = None
+    if repo:
+        mapped = (config.get("repo_roots") or {}).get(repo)
+        if not mapped:
+            return result("unavailable", f"no repo root mapped for {repo}")
+        wanted = Path(str(mapped)).expanduser().resolve()
+
+    def eligible(a):
+        if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds:
+            return False
+        if a.get("agent_status") not in ("idle", "done"):
+            return False
+        if a.get("interactive_ready") is False or a.get("launch_pending") is True:
+            return False
+        if not a.get("pane_id"):
+            return False
+        if wanted is not None:
+            cwd = a.get("foreground_cwd") or a.get("cwd")
+            if not cwd:
+                return False
+            p = Path(str(cwd)).expanduser().resolve()
+            if p != wanted and wanted not in p.parents:
+                return False
+        return True
+
+    prompt = build_prompt(event, seat)
+    # Never pass terminal control characters into a pane.
+    prompt = "".join(ch for ch in prompt if ch in "\n\t" or (ord(ch) >= 32 and not 127 <= ord(ch) <= 159))
+
+    try:
+        sessions = query("session", "list", "--json").get("sessions") or []
+    except Exception as exc:
+        return result("unavailable", f"Herdr unavailable: {exc}")
+
+    candidates = []
+    allowed_sessions = seat_cfg.get("herdr_sessions")
+    for s in sessions:
+        if not isinstance(s, dict) or not s.get("running") or not s.get("name"):
+            continue
+        name = str(s["name"])
+        if allowed_sessions and name not in allowed_sessions:
+            continue
+        try:
+            agents = query("--session", name, "agent", "list").get("result", {}).get("agents") or []
+        except Exception:
+            continue
+        for a in agents:
+            if eligible(a):
+                candidates.append((name, a))
+    candidates.sort(key=lambda x: 0 if x[1].get("agent_status") == "idle" else 1)
+
+    for name, a in candidates:
+        pane = str(a["pane_id"])
+        kind = str(a["agent"]).lower()
+        try:
+            got = query("--session", name, "agent", "get", pane).get("result", {})
+            current = got.get("agent") if isinstance(got.get("agent"), dict) else got
+            if not eligible(current):
+                continue
+            if current.get("pane_id") != pane or current.get("agent") != a.get("agent"):
+                continue
+            if a.get("terminal_id") and current.get("terminal_id") != a.get("terminal_id"):
+                continue
+            info = query("--session", name, "pane", "process-info", "--pane", pane).get("result", {}).get("process_info") or {}
+            if not _foreground_matches(info, kind):
+                continue
+        except Exception:
+            continue
+
+        try:
+            rc, out = runner([binary, "--session", name, "agent", "prompt", pane, prompt], None, None, 15)
+        except Exception as exc:
+            return result("error", f"Herdr submission uncertain in {name}/{pane}: {exc}", True)
+        code = ""
+        data = None
+        for line in [out, *str(out).splitlines()]:
+            try:
+                parsed = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                data = parsed
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    code = str(err.get("code") or "")
+                elif isinstance(err, str):
+                    code = err
+                break
+        if rc == 0 and not (isinstance(data, dict) and data.get("error")):
+            return result("delivered", f"submitted to Herdr session {name}, pane {pane}")
+        if code in {
+            "agent_blocked", "agent_not_found", "agent_not_ready", "agent_pane_not_found",
+            "agent_pane_unavailable", "pane_not_found", "target_pane_not_found", "empty_agent_prompt",
+        } or rc in (2, 127):
+            return result("unavailable", f"Herdr rejected submission before input: {code or rc}")
+        return result("error", f"Herdr submission uncertain in {name}/{pane}: exit {rc}: {str(out)[:300]}", True)
+
+    return result("unavailable", f"no live idle matching Herdr agent for {seat}")
+
+
+def adapter_chain(seat_cfg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    if "adapters" in seat_cfg:
+        raw = seat_cfg["adapters"]
+        if not isinstance(raw, list) or not raw:
+            return [("", dict(seat_cfg))]
+    else:
+        raw = [seat_cfg.get("adapter", "")]
+    chain = []
+    for item in raw:
+        cfg = dict(seat_cfg)
+        cfg.pop("adapters", None)
+        if isinstance(item, dict):
+            name = str(item.get("adapter") or item.get("name") or item.get("type") or "").strip()
+            cfg.update({k: v for k, v in item.items() if k not in ("adapter", "name", "type")})
+        else:
+            name = str(item).strip()
+        cfg["adapter"] = name
+        chain.append((name, cfg))
+    return chain
+
+
+def _effective_config(seat_cfg: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    relay = seat_cfg.get("relay_via")
+    if not relay:
+        return dict(seat_cfg)
+    parent = (config.get("seats") or {}).get(relay) or {}
+    inherited = {}
+    for k in ("url", "url_env", "bearer_env", "signature_env", "signature_mode", "signature_header", "timeout"):
+        if k in parent:
+            inherited[k] = parent[k]
+    inherited.update(seat_cfg)
+    return inherited
+
+
+def _redact(value: Any, config: dict[str, Any] | None = None) -> str:
+    text = str(value)
+    names = set()
+    for name in os.environ:
+        if re.search(r"SECRET|TOKEN|PASSWORD|PASSWD|CSRF|AUTHORIZATION|API_KEY|WEBHOOK_URL", name, re.I):
+            names.add(name)
+
+    def collect(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("url_env", "bearer_env", "signature_env", "csrf_env", "address_env") and isinstance(v, str):
+                    names.add(v)
+                else:
+                    collect(v)
+        elif isinstance(x, list):
+            for v in x:
+                collect(v)
+    collect(config or {})
+    values = {os.environ.get(n, "").strip() for n in names}
+    for v in sorted((v for v in values if v), key=len, reverse=True):
+        if len(v) >= 4:
+            text = text.replace(v, "[REDACTED]")
+    return re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
+
+
+def deliver_to_seat(
+    event: dict[str, Any],
+    seat: str,
+    seat_cfg: dict[str, Any],
+    *,
+    config: dict[str, Any],
+    dry_run: bool,
+    http_post: Callable[[str, dict[str, str], dict[str, Any], int], tuple[int, str]] = _default_http_post,
+    run_cmd: Callable[[list[str], str | None, str | None, int], tuple[int, str]] = _default_run_cmd,
+) -> DeliveryResult:
+    key = str(event.get("idempotency_key", ""))
+    effective = _effective_config(seat_cfg, config)
+    chain = adapter_chain(effective)
+    if dry_run:
+        names = " -> ".join(name for name, _ in chain)
+        detail = f"would deliver via {names}"
+        if effective.get("relay_via"):
+            detail += f" (relay via {effective['relay_via']} to {effective.get('agent_id')})"
+        return DeliveryResult(seat=seat, event_key=key, adapter=chain[0][0], status="dry_run", detail=detail)
+
+    trace: list[dict[str, Any]] = []
+    last = None
+    for name, cfg in chain:
+        try:
+            if effective.get("relay_via") and name == "webhook":
+                if not effective.get("agent_id"):
+                    raise ValueError("relay seat has no target agent_id")
+                if effective["relay_via"] not in (config.get("seats") or {}):
+                    raise ValueError("relay seat is not configured")
+            res = _deliver_one(event, seat, cfg, config=config, dry_run=False,
+                               http_post=http_post, run_cmd=run_cmd)
+        except Exception as exc:
+            res = DeliveryResult(seat=seat, event_key=key, adapter=name, status="error",
+                                 detail=f"{type(exc).__name__}: {exc}")
+        res.detail = _redact(res.detail, config)
+        status = "failed" if res.status == "error" else res.status
+        trace.append({"adapter": name, "status": status, "detail": res.detail[:400]})
+        res.adapter_trace = list(trace)
+        if res.status == "delivered":
+            return res
+        last = res
+        if res.uncertain:
+            break
+    assert last is not None
+    if len(chain) > 1:
+        last.detail = "; ".join(f"{t['adapter']}: {t['status']} ({t['detail']})" for t in trace)
+    if last.status != "error":
+        last.status = "error"
+    return last
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def _epoch(value: Any) -> float:
+    if value is None:
+        return float("inf")
+    if isinstance(value, (int, float)):
+        return float(value)
+    return datetime.fromisoformat(str(value)).timestamp()
+
+
+def _load_failed(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"entries": {}, "alerted": [], "evicted": 0}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        raise ValueError(f"invalid router failure state: {path}")
+    data.setdefault("alerted", [])
+    data.setdefault("evicted", 0)
+    return data
+
+
+def _uses_larry_webhook(seat: str, seat_cfg: dict[str, Any] | None, config: dict[str, Any]) -> bool:
+    if _norm_seat(seat) in ("grok bot", "larry"):
+        return True
+    if not seat_cfg:
+        return False
+    if seat_cfg.get("relay_via"):
+        return True
+    larry = (config.get("seats") or {}).get("Grok Bot") or {}
+    for name, cfg in adapter_chain(_effective_config(seat_cfg, config)):
+        if name != "webhook":
+            continue
+        for k in ("url_env", "bearer_env", "signature_env"):
+            v = cfg.get(k)
+            if v and (v in ("GROK_BOT_WEBHOOK_URL", "GROK_BOT_WEBHOOK_SECRET") or v == larry.get(k)):
+                return True
+        if cfg.get("url"):
+            larry_url = larry.get("url") or os.environ.get(str(larry.get("url_env") or "GROK_BOT_WEBHOOK_URL"), "")
+            if larry_url and cfg["url"] == larry_url:
+                return True
+    return str(seat_cfg.get("agent_id") or "") == LARRY_ID
+
+
+def _default_publish_alert(root: Path, alert: dict[str, Any]) -> None:
+    publisher = Path(__file__).resolve().parent / "publish.py"
+    cmd = [sys.executable, str(publisher), "--topic", ALERT_TOPIC, "--actor", "bus-router",
+           "--key", alert["key"]]
+    for k, v in alert["refs"].items():
+        cmd.append(f"--ref={k}={v}")
+    cmd.append("--note=" + alert["note"])
+    env = dict(os.environ, AGENT_BUS_ROOT=str(root))
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+    if p.returncode:
+        raise RuntimeError(f"alert publisher exited {p.returncode}: {(p.stderr or p.stdout).strip()[:300]}")
+    out = json.loads(p.stdout)
+    if out.get("status") not in ("published", "duplicate"):
+        raise RuntimeError(f"unexpected alert publisher status: {out.get('status')}")
 
 
 def route_pending(
@@ -345,18 +740,26 @@ def route_pending(
     now_epoch: float | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], int], tuple[int, str]] = _default_http_post,
     run_cmd: Callable[[list[str], str | None, str | None, int], tuple[int, str]] = _default_run_cmd,
+    publish_alert: Callable[[Path, dict[str, Any]], None] | None = None,
+    retry_only: bool = False,
 ) -> list[DeliveryResult]:
-    """Process all new events since state/router/cursor.json with idempotency, hop-cap, and rate limits."""
+    """Process new events and due retries with idempotency, hop-cap, and rate limits."""
     state_dir = root / "state" / "router"
     state_dir.mkdir(parents=True, exist_ok=True)
     lock_path = state_dir / "router.lock"
     cursor_path = state_dir / "cursor.json"
     delivered_path = state_dir / "delivered.json"
+    failed_path = state_dir / "failed.json"
 
     now = time.time() if now_epoch is None else now_epoch
     max_hops = int(config.get("max_hops", 3))
     rate_window = int(config.get("rate_window_seconds", 300))
     max_wakes = int(config.get("max_wakes_per_window", 3))
+    retry_cfg = config.get("retry") or {}
+    max_attempts = max(1, int(retry_cfg.get("max_attempts", 4)))
+    base_delay = max(1, int(retry_cfg.get("base_delay_seconds", 60)))
+    max_delay = max(base_delay, int(retry_cfg.get("max_delay_seconds", 3600)))
+    max_entries = max(1, int(retry_cfg.get("max_entries", 200)))
 
     results: list[DeliveryResult] = []
     with lock_path.open("w", encoding="utf-8") as lock_fh:
@@ -365,11 +768,184 @@ def route_pending(
         delivered = _load_json(delivered_path, {"keys": {}, "recent_wakes": {}})
         delivered_keys: dict[str, str] = delivered.setdefault("keys", {})
         recent_wakes: dict[str, list[float]] = delivered.setdefault("recent_wakes", {})
+        failed = _load_failed(failed_path)
+        entries: dict[str, dict[str, Any]] = failed["entries"]
+        failed_changed = False
 
         events, next_cursor = read_new_events(root / "events", cursor)
         seats_cfg = config.get("seats") or {}
 
+        def save_failed():
+            nonlocal failed_changed
+            while len(entries) > max_entries:
+                victim = None
+                for status in ("resolved", "dead_letter", "retrying"):
+                    candidates = [k for k, v in entries.items() if v.get("status") == status]
+                    if candidates:
+                        victim = candidates[0]
+                        break
+                if victim is None:
+                    victim = next(iter(entries))
+                removed = entries.pop(victim)
+                failed["evicted"] = int(failed.get("evicted", 0)) + 1
+                print(f"bus_router: failure state limit reached; evicted {removed.get('status')} entry "
+                      f"key={removed.get('event_key')} seat={removed.get('seat')}", file=sys.stderr)
+            _atomic_write_json(failed_path, failed)
+            failed_path.chmod(0o600)
+            failed_changed = True
+
+        def emit_alert(fid: str):
+            entry = entries.get(fid)
+            if not entry or entry.get("alert_status") != "pending":
+                return
+            seat = entry["seat"]
+            topic = str(entry["event"].get("topic") or "")
+            if (_uses_larry_webhook(seat, seats_cfg.get(seat), config)
+                    or topic.startswith("alert.") or entry["event"].get("actor") == "bus-router"):
+                entry["alert_status"] = "suppressed"
+                save_failed()
+                return
+            alert_key = "router-failure-" + hashlib.sha256(fid.encode("utf-8")).hexdigest()[:24]
+            if alert_key in failed["alerted"]:
+                entry["alert_status"] = "sent"
+                save_failed()
+                return
+            alert = {
+                "key": alert_key,
+                "refs": {
+                    "event_key": entry["event_key"],
+                    "seat": seat,
+                    "attempts": entry["attempts"],
+                    "status": entry["status"],
+                    "hop": 1,
+                },
+                "note": _redact(
+                    f"Agent-bus delivery to {seat} failed for {entry['event_key']}; "
+                    f"{entry['status']}. See state/router/failed.json.", config)[:400],
+            }
+            try:
+                (publish_alert or _default_publish_alert)(root, alert)
+            except Exception as exc:
+                print(f"bus_router: could not publish failure alert for seat={seat} key={entry['event_key']}: "
+                      f"{_redact(exc, config)}", file=sys.stderr)
+                return
+            entry["alert_status"] = "sent"
+            failed["alerted"].append(alert_key)
+            failed["alerted"] = failed["alerted"][-2000:]
+            save_failed()
+
+        def record_failure(ev, key, seat, res):
+            fid = f"{key}::{seat}"
+            previous = entries.get(fid)
+            attempts = int(previous.get("attempts", 0)) + 1 if previous else 1
+            limit = int(previous.get("max_attempts", max_attempts)) if previous else max_attempts
+            dead = attempts >= limit or res.uncertain
+            clean = {k: v for k, v in ev.items() if not k.startswith("_")}
+            refs = clean.get("refs") or {}
+            summary = {
+                "topic": clean.get("topic"),
+                "actor": clean.get("actor"),
+                "idempotency_key": key,
+                "ts": clean.get("ts"),
+                "work_id": refs.get("work_id"),
+                "owner": refs.get("owner"),
+                "note": _redact(clean.get("note", ""), config)[:400],
+            }
+            suppressed = (
+                _uses_larry_webhook(seat, seats_cfg.get(seat), config)
+                or str(ev.get("topic", "")).startswith("alert.")
+                or ev.get("actor") == "bus-router"
+            )
+            delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
+            entries[fid] = {
+                "event_key": key,
+                "seat": seat,
+                "attempts": attempts,
+                "max_attempts": limit,
+                "next_retry_at": None if dead else _iso(now + delay),
+                "last_error": _redact(res.detail, config)[:1200],
+                "adapter_trace": res.adapter_trace,
+                "event": summary,
+                "delivery_event": clean,
+                "status": "dead_letter" if dead else "retrying",
+                "first_failed_at": previous.get("first_failed_at") if previous else _iso(now),
+                "updated_at": _iso(now),
+                "alert_status": previous.get("alert_status", "suppressed") if previous else ("suppressed" if suppressed else "pending"),
+            }
+            save_failed()
+            entry = entries[fid]
+            print(f"bus_router: delivery failed seat={seat} key={key} attempt={attempts}/{limit} "
+                  f"status={entry['status']} next_retry_at={entry['next_retry_at']} error={entry['last_error']}",
+                  file=sys.stderr)
+            emit_alert(fid)
+
+        def mark_delivered(fid, seat, wakes):
+            delivered_keys[fid] = _iso(now)
+            wakes.append(now)
+            recent_wakes[seat] = wakes
+            _atomic_write_json(delivered_path, delivered)
+
+        completed = set()
         for ev in events:
+            if ev.get("topic") == "work.done":
+                wid = (ev.get("refs") or {}).get("work_id")
+                if wid:
+                    completed.add(str(wid))
+
+        attempted: set[str] = set()
+        for fid, entry in list(entries.items()):
+            if entry.get("status") != "retrying":
+                continue
+            seat = entry["seat"]
+            key = entry["event_key"]
+            ev = dict(entry.get("delivery_event") or {})
+            seat_cfg = seats_cfg.get(seat)
+            adapter = adapter_chain(seat_cfg)[0][0] if seat_cfg else ""
+            wid = (ev.get("refs") or {}).get("work_id")
+            done = ev.get("topic") == "work.owed" and wid and str(wid) in completed
+            if fid in delivered_keys or done:
+                if not dry_run:
+                    entry.update(status="resolved", next_retry_at=None, updated_at=_iso(now),
+                                 resolution="already delivered" if fid in delivered_keys else "work.done")
+                    entry.pop("delivery_event", None)
+                    if entry.get("alert_status") == "pending":
+                        entry["alert_status"] = "suppressed"
+                    save_failed()
+                continue
+            if _epoch(entry.get("next_retry_at")) > now:
+                continue
+            if not seat_cfg or seat not in resolve_targets(ev, config):
+                if not dry_run:
+                    entry.update(status="dead_letter", next_retry_at=None, updated_at=_iso(now),
+                                 last_error="seat or route no longer eligible in router config")
+                    save_failed()
+                continue
+            wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
+            if len(wakes) >= max_wakes:
+                results.append(DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="skipped_rate",
+                                              detail="retry deferred by rate limit"))
+                continue
+            attempted.add(fid)
+            res = deliver_to_seat(ev, seat, seat_cfg, config=config, dry_run=dry_run,
+                                  http_post=http_post, run_cmd=run_cmd)
+            results.append(res)
+            if dry_run:
+                continue
+            if res.status == "delivered":
+                mark_delivered(fid, seat, wakes)
+                entry.update(attempts=int(entry["attempts"]) + 1, status="resolved", next_retry_at=None,
+                             updated_at=_iso(now), adapter_trace=res.adapter_trace, resolution="delivered")
+                entry.pop("delivery_event", None)
+                save_failed()
+            else:
+                record_failure(ev, key, seat, res)
+
+        if not dry_run:
+            for fid, entry in list(entries.items()):
+                if fid not in attempted and entry.get("alert_status") == "pending":
+                    emit_alert(fid)
+
+        for ev in ([] if retry_only else events):
             key = str(ev.get("idempotency_key") or f"{ev.get('_source_file')}:{ev.get('_source_line')}")
             refs = ev.get("refs") or {}
             try:
@@ -377,43 +953,38 @@ def route_pending(
             except (TypeError, ValueError):
                 hop = 0
 
-            targets = resolve_targets(ev, config)
-            for seat in targets:
+            for seat in resolve_targets(ev, config):
                 dedupe_id = f"{key}::{seat}"
-                if dedupe_id in delivered_keys:
-                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=str(seats_cfg[seat].get("adapter", "")), status="skipped_dupe"))
+                first_adapter = adapter_chain(seats_cfg[seat])[0][0]
+                if dedupe_id in delivered_keys or dedupe_id in entries:
+                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=first_adapter, status="skipped_dupe"))
                     continue
                 if hop >= max_hops:
-                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=str(seats_cfg[seat].get("adapter", "")), status="skipped_hop", detail=f"hop={hop} >= {max_hops}"))
+                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=first_adapter, status="skipped_hop", detail=f"hop={hop} >= {max_hops}"))
                     continue
 
                 wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
                 if len(wakes) >= max_wakes:
-                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=str(seats_cfg[seat].get("adapter", "")), status="skipped_rate", detail=f"{len(wakes)}/{max_wakes} in {rate_window}s"))
+                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=first_adapter, status="skipped_rate", detail=f"{len(wakes)}/{max_wakes} in {rate_window}s"))
                     continue
 
-                res = deliver_to_seat(
-                    ev,
-                    seat,
-                    seats_cfg[seat],
-                    config=config,
-                    dry_run=dry_run,
-                    http_post=http_post,
-                    run_cmd=run_cmd,
-                )
+                res = deliver_to_seat(ev, seat, seats_cfg[seat], config=config, dry_run=dry_run,
+                                      http_post=http_post, run_cmd=run_cmd)
                 results.append(res)
                 if not dry_run and res.status == "delivered":
-                    delivered_keys[dedupe_id] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds")
-                    wakes.append(now)
-                    recent_wakes[seat] = wakes
+                    mark_delivered(dedupe_id, seat, wakes)
+                elif not dry_run and res.status != "dry_run":
+                    record_failure(ev, key, seat, res)
 
         if not dry_run:
             # Trim old delivered keys if huge (keep last 2000)
             if len(delivered_keys) > 2000:
-                keep = list(delivered_keys.items())[-2000:]
-                delivered["keys"] = dict(keep)
+                delivered["keys"] = dict(list(delivered_keys.items())[-2000:])
+            if retry_only and not results and not failed_changed:
+                return results
             _atomic_write_json(delivered_path, delivered)
-            _atomic_write_json(cursor_path, next_cursor)
+            if not retry_only:
+                _atomic_write_json(cursor_path, next_cursor)
 
     return results
 
@@ -424,6 +995,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="Path to router.json config")
     ap.add_argument("--init", action="store_true", help="Initialize cursor to current EOF without dispatching old events")
     ap.add_argument("--go", action="store_true", help="Actually deliver events (default is dry-run)")
+    ap.add_argument("--retry-failed", action="store_true", help="Only retry due failed deliveries (requires --go to deliver)")
     args = ap.parse_args(argv)
 
     root = bus_root(args.bus_root)
@@ -439,10 +1011,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    results = route_pending(root, config, dry_run=not args.go)
+    results = route_pending(root, config, dry_run=not args.go, retry_only=args.retry_failed)
     for r in results:
-        print(f"{r.status:14s} seat={r.seat} adapter={r.adapter} key={r.event_key} {r.detail}".rstrip())
-    if not results:
+        trace = ""
+        if len(r.adapter_trace) > 1:
+            trace = " trace=" + ",".join(f"{t['adapter']}:{t['status']}" for t in r.adapter_trace)
+        print(_redact(f"{r.status:14s} seat={r.seat} adapter={r.adapter} key={r.event_key} {r.detail}{trace}".rstrip(), config))
+    if not results and not args.retry_failed:
         print("bus_router: no new matching events")
     return 1 if any(r.status == "error" for r in results) else 0
 
