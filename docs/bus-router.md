@@ -39,3 +39,29 @@ cp ~/Projects/agent-bus/docs/systemd/agent-bus-router.{path,service} ~/.config/s
 systemctl --user daemon-reload
 systemctl --user enable --now agent-bus-router.path
 ```
+
+## Fallback chains, retries, and specialist relays
+
+A seat may set an ordered `adapters` list (strings or objects with an `adapter` field and overrides).
+It takes precedence over the legacy single `adapter`, which remains supported.
+Claude Code and Grok CLI try `herdr_pane` first, then `cli_oneshot`.
+The Herdr adapter uses `herdr agent prompt <pane> <text>` only for an idle or done matching agent
+whose foreground process is that agent. When the event names a repository, the pane must be in that repository.
+If Herdr rejects a prompt before sending it, the router falls back. If submission is uncertain
+(for example a timeout), the delivery is recorded as a dead letter instead of being sent twice.
+
+Failed live deliveries are stored in `state/router/failed.json` (default limit 200 entries).
+There are 4 attempts in total by default, with delays of 60, 120, and 240 seconds.
+Every live run retries due entries. `--retry-failed` processes only retries; add `--go` to deliver.
+`agent-bus-router-retry.timer` runs these retries every minute:
+
+    cp docs/systemd/agent-bus-router-retry.{service,timer} ~/.config/systemd/user/
+    systemctl --user daemon-reload
+    systemctl --user enable --now agent-bus-router-retry.timer
+
+The first failure publishes one `alert.router_delivery_failed` event per event and seat.
+Failures delivering to Grok Bot or to a specialist relayed through Grok Bot are recorded and logged,
+but do not publish an alert.
+
+Specialist seats with `relay_via: "Grok Bot"` inherit that seat's webhook settings.
+Their payload includes `seat`, `target_agent_id`, `relay_via`, and the original `refs`.

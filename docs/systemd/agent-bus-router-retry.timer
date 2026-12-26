@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for due agent-bus router retries every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=10s
+Unit=agent-bus-router-retry.service
+
+[Install]
+WantedBy=timers.target
