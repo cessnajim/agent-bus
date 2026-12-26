@@ -1,0 +1,8 @@
+[Unit]
+Description=Route new agent-bus events to configured agent adapters
+
+[Service]
+Type=oneshot
+Environment=AGENT_BUS_ROOT=%h/Projects/agent-bus
+EnvironmentFile=-%h/.config/agent-bus/router.env
+ExecStart=/usr/bin/python3 %h/Projects/agent-bus/bin/bus_router.py --config %h/.config/agent-bus/router.json --go

@@ -1,0 +1,48 @@
+{
+  "max_hops": 3,
+  "rate_window_seconds": 300,
+  "max_wakes_per_window": 3,
+  "repo_roots": {
+    "cessnajim/northidaholabs": "~/Projects/northidaholabs",
+    "cessnajim/canopylift-3d": "~/Projects/canopylift-3d",
+    "cessnajim/agent-bus": "~/Projects/agent-bus"
+  },
+  "topic_routes": {
+    "alert.*": ["Grok Bot"]
+  },
+  "seats": {
+    "Grok Bot": {
+      "adapter": "webhook",
+      "agent_id": "bedb13fb-aecb-4e5a-840d-523a921d977a",
+      "url_env": "GROK_BOT_WEBHOOK_URL",
+      "bearer_env": "GROK_BOT_WEBHOOK_TOKEN",
+      "timeout": 20
+    },
+    "Antigravity": {
+      "adapter": "agy_http",
+      "address_env": "ANTIGRAVITY_LS_ADDRESS",
+      "csrf_env": "ANTIGRAVITY_CSRF_TOKEN",
+      "model": "flash"
+    },
+    "Claude Code": {
+      "adapter": "cli_oneshot",
+      "command": [
+        "/home/jim/.local/bin/claude",
+        "-p",
+        "{prompt}",
+        "--max-turns",
+        "8"
+      ],
+      "timeout": 180
+    },
+    "Grok CLI": {
+      "adapter": "cli_oneshot",
+      "command": [
+        "/home/jim/.local/bin/grok",
+        "-p",
+        "{prompt}"
+      ],
+      "timeout": 180
+    }
+  }
+}
