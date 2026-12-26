@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch agent-bus events directory for instant push routing (inotify, zero polling)
+
+[Path]
+PathModified=%h/Projects/agent-bus/events
+Unit=agent-bus-router.service
+
+[Install]
+WantedBy=default.target
