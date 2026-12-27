@@ -1,8 +1,13 @@
 # External CLI agents
 
-Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora. They are not Grok Bot agents: they have no agent id, nobody can DM them, and they are never flagged silent. They pull the bus.
+Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora. They are not Grok Bot agents: they have no Grok Bot agent id, `publish.py` never DMs them, and they are never flagged silent. They pull the bus via `busctl.py inbox`, and when `bin/bus_router.py` is configured and running (see `examples/router.example.json`), the router can also push wakeups to them via configured adapters (`agy_http`, `herdr_pane`, `cli_oneshot`) while `busctl.py inbox` remains the pull fallback.
 
 Catalog: `external_actors` in `catalog/topics.json`. Canonical seats stay `Claude Code`, `Antigravity`, and `Grok CLI`, so `claude-code` and `Claude Code` are the same owner for `work.owed`.
+
+## Publishing scope and refs
+
+- **`site.pr_opened` scope**: publish `site.pr_opened` only for public site deployable PRs (PRs on public site repos awaiting Jim's merge decision before a live deploy, e.g. `northidaholabs.com`, `naturenet.ai`, `news.latah`, `outandaboutwithjim.com`). Do not publish `site.pr_opened` for internal tooling, libraries, or non-site repos.
+- **`category` and `product` refs**: on `site.pr_opened`, `site.deployed`, and `work.done`, include `--ref category=<category>` (one of `feature|bugfix|seo|ml-model|infra|qa|deploy`) and `--ref product=<product>` (short product name, e.g. `cad.northidaholabs.com`, `corridor/PCC`, `laz-to-dxf`, `naturenet`) for provider and workstream tracking.
 
 ## Pull and ack
 

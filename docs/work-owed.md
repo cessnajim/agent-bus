@@ -2,7 +2,7 @@
 
 `work.owed` is the bus's shared to-do list. It says who owes what, and names a finish that GitHub can show. `work.done` is the owner's claim that the item is finished or dropped. The claim does not close the item. GitHub does.
 
-Seven seats may publish and read both topics: Admin, Grok Bot, North Idaho Labs, NatureNet, Content Studio, OAWJ Shop and Claude Code.
+Nine seats may publish and read both topics: Admin, Grok Bot, North Idaho Labs, NatureNet, Content Studio, OAWJ Shop, Claude Code, Antigravity and Grok CLI.
 
 The facts here come from `catalog/topics.json` and `tests/test_work_owed.py`. If this page and the catalog disagree, the catalog is right.
 
@@ -35,7 +35,7 @@ Use `pr_merged` for a code change. Use `file_committed` when the work product is
 ## Who is told
 
 - **The owner is told** when `work.owed` is published. A known alias resolves to its seat, so `owner=larry` reaches Grok Bot.
-- **Claude Code is never sent a message.** It has no agent id, so work owed by Claude Code is pull-only: a Claude session sees it the next time it checks the bus.
+- **External CLI seats (`Claude Code`, `Antigravity`, `Grok CLI`) are never sent a Grok Bot DM.** They have no Grok Bot agent id, so `publish.py` does not DM them. When `bin/bus_router.py` is configured and running (see `examples/router.example.json`), it can push wakeups to external CLI seats via their configured adapters (such as `agy_http`, `herdr_pane`, or `cli_oneshot`). `busctl.py inbox` remains the pull fallback so any session picks up open `work.owed` items on its next bus check.
 - **An agent is not told about work it gave itself.**
 - **`work.done` tells nobody.** It is pull-only. It clears the chase for its own `work_id` and no other.
 
@@ -86,7 +86,7 @@ bin/publish.py --topic work.owed --actor "Grok Bot" --key review-legend-fix \
   --note "Review the legend fix and write the verdict to reviews/legend-fix.md."
 ```
 
-Nobody is messaged, because the owner is Claude Code. A Claude session finds the item on its next bus check, commits `reviews/legend-fix.md` to the default branch, pushes, and publishes:
+No Grok Bot DM is sent, because the owner is Claude Code (if `bin/bus_router.py` is configured, it can push a wakeup to the seat; otherwise a Claude session finds the item on its next `busctl.py inbox` check). Claude commits `reviews/legend-fix.md` to the default branch, pushes, and publishes:
 
 ```bash
 bin/publish.py --topic work.done --actor "Claude Code" --key review-legend-fix-done \
