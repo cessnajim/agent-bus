@@ -66,7 +66,7 @@ The first failure publishes one `alert.router_delivery_failed` event per event a
 Failures delivering to Grok Bot or to a specialist relayed through Grok Bot are recorded and logged,
 but do not publish an alert (to prevent infinite alert loops). To ensure Grok Bot webhook outages cannot
 leave relayed seats silently dark, `bin/webhook_health.py` (also invoked by `bin/bus_watchdog.py`)
-independently checks `state/router/failed.json` and supports `--probe` for HTTP reachability.
+independently checks `state/router/failed.json` (ignoring rate-limited deferrals and dead letters older than 48h via `--dead-letter-max-age-hours`) and supports `--probe` for HTTP reachability.
 
 Specialist seats with `relay_via: "Grok Bot"` inherit that seat's webhook settings.
 Their payload includes `seat`, `target_agent_id`, `relay_via`, and the original `refs`.

@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,7 +39,8 @@ import chase  # noqa: E402
 
 DEFAULT_CONFIG = Path.home() / ".config" / "agent-bus" / "router.json"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "agent-bus" / "router.env"
-ACTIVE_FAILURE_STATUSES = {"retrying", "dead_letter", "error"}
+ACTIVE_FAILURE_STATUSES = {"retrying", "dead_letter"}
+DEFAULT_DEAD_LETTER_MAX_AGE_HOURS = 48.0
 
 
 def _sanitize_url(url: str) -> str:
@@ -137,8 +139,31 @@ def _resolve_grok_webhook_url(
     return None, "no webhook url/url_env configured for Grok Bot"
 
 
-def inspect_failed_queue(failed_data: Any, config: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Return active Grok Bot / relayed-webhook failures from state/router/failed.json."""
+def _entry_epoch(entry: dict[str, Any]) -> float | None:
+    for field in ("updated_at", "last_attempt_at", "first_failed_at"):
+        val = entry.get(field)
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            dt = chase.parse_ts(val.strip())
+            if dt is not None:
+                return dt.timestamp()
+    return None
+
+
+def inspect_failed_queue(
+    failed_data: Any,
+    config: dict[str, Any] | None,
+    *,
+    now_epoch: float | None = None,
+    dead_letter_max_age_hours: float = DEFAULT_DEAD_LETTER_MAX_AGE_HOURS,
+) -> list[dict[str, Any]]:
+    """Return active Grok Bot / relayed-webhook failures from state/router/failed.json.
+
+    Excludes rate-limited deferrals (alert_status == "rate_deferred", or attempts == 0
+    with no adapter_trace) and dead_letter entries older than dead_letter_max_age_hours
+    so old resolved outages do not alert forever.
+    """
     if not isinstance(failed_data, dict):
         return []
     entries = failed_data.get("entries")
@@ -146,6 +171,8 @@ def inspect_failed_queue(failed_data: Any, config: dict[str, Any] | None) -> lis
         return []
     cfg = config if isinstance(config, dict) else {}
     seats_cfg = cfg.get("seats") or {}
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    max_age_sec = max(0.0, float(dead_letter_max_age_hours)) * 3600.0
     hits: list[dict[str, Any]] = []
     for key, entry in entries.items():
         if not isinstance(entry, dict):
@@ -153,6 +180,18 @@ def inspect_failed_queue(failed_data: Any, config: dict[str, Any] | None) -> lis
         status = str(entry.get("status") or "").strip().lower()
         if status not in ACTIVE_FAILURE_STATUSES:
             continue
+        # Rate-limited wakes are healthy deferrals, not webhook failures
+        if str(entry.get("alert_status") or "").strip().lower() == "rate_deferred":
+            continue
+        attempts = entry.get("attempts", 0)
+        trace = entry.get("adapter_trace")
+        if status == "retrying" and attempts == 0 and not trace:
+            continue
+        # Bound dead_letter alerting window so historical dead letters don't alert forever
+        if status == "dead_letter" and max_age_sec > 0:
+            ts_val = _entry_epoch(entry)
+            if ts_val is not None and (now_ts - ts_val) > max_age_sec:
+                continue
         seat = str(entry.get("seat") or "")
         seat_cfg = seats_cfg.get(seat) if isinstance(seats_cfg, dict) else None
         if bus_router._uses_larry_webhook(seat, seat_cfg, cfg):
@@ -161,7 +200,7 @@ def inspect_failed_queue(failed_data: Any, config: dict[str, Any] | None) -> lis
                 "seat": seat or "<unknown>",
                 "adapter": _entry_adapter(entry),
                 "status": status,
-                "attempts": entry.get("attempts", 1),
+                "attempts": attempts,
                 "last_error": str(entry.get("last_detail") or entry.get("last_error") or entry.get("detail") or "")[:200],
                 "next_retry_at": entry.get("next_retry_at"),
             })
@@ -204,6 +243,8 @@ def check_health(
     probe_url: str | None = None,
     probe_timeout: float = 5.0,
     opener=None,
+    now_epoch: float | None = None,
+    dead_letter_max_age_hours: float = DEFAULT_DEAD_LETTER_MAX_AGE_HOURS,
 ) -> dict[str, Any]:
     config, cfg_err = _load_json(config_path) if config_path else (None, None)
     failed_data, failed_err = _load_json(failed_path)
@@ -216,7 +257,7 @@ def check_health(
     if cfg_err and config_path and config_path.exists():
         errors.append(cfg_err)
 
-    webhook_failures = inspect_failed_queue(failed_data, config)
+    webhook_failures = inspect_failed_queue(failed_data, config, now_epoch=now_epoch, dead_letter_max_age_hours=dead_letter_max_age_hours)
 
     probe_result: dict[str, Any] | None = None
     if do_probe:
@@ -245,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true", help="Also run an HTTP reachability probe against the Grok Bot webhook")
     ap.add_argument("--probe-url", help="Explicit http/https webhook URL to probe (overrides router.json)")
     ap.add_argument("--probe-timeout", type=float, default=5.0)
+    ap.add_argument("--dead-letter-max-age-hours", type=float, default=DEFAULT_DEAD_LETTER_MAX_AGE_HOURS, help="ignore dead_letter entries older than N hours (default 48)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -260,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
             do_probe=args.probe,
             probe_url=args.probe_url,
             probe_timeout=args.probe_timeout,
+            dead_letter_max_age_hours=args.dead_letter_max_age_hours,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"webhook_health error: {type(exc).__name__}", file=sys.stderr)

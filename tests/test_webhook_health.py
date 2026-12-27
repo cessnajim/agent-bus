@@ -64,7 +64,7 @@ def test_contract_with_real_bus_router_failed_json(tmp_path: Path, monkeypatch):
         tmp_path,
         config,
         dry_run=False,
-        now_epoch=1766854800.0,
+        now_epoch=1798390800.0,
         http_post=lambda url, hdrs, body, to: (502, "bad gateway"),
         publish_alert=lambda root, alert: None,
     )
@@ -161,3 +161,82 @@ def test_corrupt_failed_json_and_cli_exit_codes(tmp_path: Path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["ok"] is False
     assert data["errors"]
+
+
+def test_rate_deferred_entries_are_not_reported_as_failures(tmp_path: Path, monkeypatch):
+    """Drive route_pending past max_wakes_per_window and confirm rate_deferred entries do not alert."""
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "events").mkdir()
+    (tmp_path / "state" / "router").mkdir(parents=True)
+    (tmp_path / "catalog" / "topics.json").write_text((ROOT / "catalog" / "topics.json").read_text())
+    rows = [
+        json.dumps({
+            "ts": f"2026-12-27T09:00:0{i}-08:00",
+            "topic": "work.owed",
+            "actor": "Admin",
+            "idempotency_key": f"work.owed:rl-{i}:2026-12-27",
+            "refs": {"owner": "Job Search", "repo": "agent-bus", "done_when": "merged"},
+            "note": f"burst {i}",
+        })
+        for i in range(4)
+    ]
+    (tmp_path / "events" / "2026-12-27.jsonl").write_text("
+".join(rows) + "
+")
+
+    monkeypatch.setenv("GROK_BOT_WEBHOOK_URL", "https://hooks.example.test/tok")
+    config = {
+        "seats": {
+            "Grok Bot": {"adapters": ["webhook"], "url_env": "GROK_BOT_WEBHOOK_URL"},
+            "Job Search": {"relay_via": "Grok Bot"},
+        },
+        "rate_limit": {"window_seconds": 300, "max_wakes_per_window": 2},
+    }
+    cfg_path = tmp_path / "router.json"
+    cfg_path.write_text(json.dumps(config))
+
+    bus_router.route_pending(
+        tmp_path,
+        config,
+        dry_run=False,
+        now_epoch=1798390800.0,
+        http_post=lambda url, hdrs, body, to: (200, "ok"),
+        publish_alert=lambda root, alert: None,
+    )
+
+    failed_path = tmp_path / "state" / "router" / "failed.json"
+    assert failed_path.exists()
+    raw = json.loads(failed_path.read_text())
+    assert any(e.get("alert_status") == "rate_deferred" for e in raw["entries"].values())
+
+    rep = webhook_health.check_health(failed_path=failed_path, config_path=cfg_path, now_epoch=1798390800.0)
+    assert rep["ok"] is True
+    assert rep["webhook_failures"] == []
+
+
+def test_old_dead_letter_does_not_alert_forever(tmp_path: Path):
+    cfg = tmp_path / "router.json"
+    cfg.write_text(json.dumps({"seats": {"Grok Bot": {"adapters": ["webhook"], "url_env": "GROK_BOT_WEBHOOK_URL"}}}))
+    now_ep = 1798390800.0
+    old_ep = now_ep - (72 * 3600)
+    recent_ep = now_ep - (2 * 3600)
+    failed = tmp_path / "failed.json"
+    failed.write_text(json.dumps({
+        "entries": {
+            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": old_ep, "last_detail": "HTTP 503"},
+            "recent_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": recent_ep, "last_detail": "HTTP 503"},
+        }
+    }))
+    rep = webhook_health.check_health(failed_path=failed, config_path=cfg, now_epoch=now_ep, dead_letter_max_age_hours=48.0)
+    assert rep["ok"] is False
+    assert [f["key"] for f in rep["webhook_failures"]] == ["recent_dl"]
+
+    # When only the old dead letter exists, health is OK
+    failed.write_text(json.dumps({
+        "entries": {
+            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": old_ep, "last_detail": "HTTP 503"},
+        }
+    }))
+    rep2 = webhook_health.check_health(failed_path=failed, config_path=cfg, now_epoch=now_ep, dead_letter_max_age_hours=48.0)
+    assert rep2["ok"] is True
+    assert rep2["webhook_failures"] == []

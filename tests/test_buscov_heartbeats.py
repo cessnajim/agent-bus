@@ -58,8 +58,9 @@ def test_heartbeat_merges_with_snapshot_and_handles_bad_or_future_dates(tmp_path
     (hb_dir / "bad-date.json").write_text(json.dumps({"agent": "Consulting", "last_run": "2026-13-45"}))
     # Corrupt JSON must be skipped
     (hb_dir / "corrupt.json").write_text("{not json")
-    # Future date must be clamped to today
+    # Far-future date must be rejected (not pin liveness forever)
     (hb_dir / "future.json").write_text(json.dumps({"agent": "Consulting", "date": "2099-01-01"}))
+    (hb_dir / "valid.json").write_text(json.dumps({"agent": "Consulting", "date": "2026-12-27"}))
     # Snapshot covers Job Search (must NOT be suppressed just because hb_dir exists!)
     snap = tmp_path / "liveness.json"
     snap.write_text(json.dumps({"agents": {"Job Search": "2026-12-26"}}))
@@ -67,7 +68,7 @@ def test_heartbeat_merges_with_snapshot_and_handles_bad_or_future_dates(tmp_path
     cat = _mini_catalog(tmp_path / "missing-logs", heartbeat_dir=hb_dir, snapshot="liveness.json")
     now = datetime(2026, 12, 27, 12, 0, tzinfo=chase.BUS_TZ)
     live = buscov.context_log_liveness(cat, tmp_path, now=now)
-    assert live["Consulting"]["date"] == "2026-12-27"  # clamped from 2099-01-01
+    assert live["Consulting"]["date"] == "2026-12-27"  # from valid.json; 2099 ignored
     assert live["Job Search"]["date"] == "2026-12-26"  # merged from snapshot
 
     rows = {r["agent"]: r for r in buscov.agent_rows(cat, [], now, 3, live)}

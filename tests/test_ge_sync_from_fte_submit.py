@@ -49,7 +49,7 @@ def test_upsert_opportunity_and_company_idempotent():
     }
     opp_id = ge.derive_opp_id(refs["company"], refs["role"])
     action1 = ge.upsert_opportunity(tracker, opp_id, refs, "2026-12-26", "bus-key-1", "Job Search")
-    assert action1 == "inserted"
+    assert action1 == "created"
     ge.upsert_company(tracker, refs, "2026-12-26", opp_id, "bus-key-1")
     assert len(tracker["opportunities"]) == 1
     assert len(tracker["companies"]) == 1

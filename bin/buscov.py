@@ -117,6 +117,8 @@ def _extract_heartbeat_date(data: dict, today: date) -> str | None:
             if dt is not None:
                 parsed_day = dt.astimezone(chase.BUS_TZ).date()
         if parsed_day is not None:
+            if parsed_day > today + timedelta(days=1):
+                return None
             if parsed_day > today:
                 parsed_day = today
             return parsed_day.isoformat()
