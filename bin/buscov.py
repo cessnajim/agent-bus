@@ -98,7 +98,38 @@ def _log_day(path: Path):
     return date.fromisoformat(m.group(1)) if m else None
 
 
-def context_log_liveness(catalog: dict, root: Path) -> dict:
+def _extract_heartbeat_date(data: dict) -> str | None:
+    for key in ("last_run", "ts", "updated_at", "date", "last_hit"):
+        val = data.get(key)
+        if isinstance(val, str) and re.match(r"^\d{4}-\d{2}-\d{2}", val.strip()):
+            return val.strip()[:10]
+    return None
+
+
+def _heartbeat_dirs(catalog: dict, log_dirs: list[Path], explicit_dirs: list[Path] | None = None) -> list[Path]:
+    cov = catalog.get("coverage", {})
+    dirs: list[Path] = []
+    if explicit_dirs:
+        dirs.extend(Path(d).expanduser() for d in explicit_dirs)
+    env_hb = __import__("os").environ.get("AGENT_BUS_HEARTBEAT_DIR", "").strip()
+    if env_hb:
+        dirs.extend(Path(d).expanduser() for d in env_hb.split(":") if d.strip())
+    for d in cov.get("heartbeat_dirs") or []:
+        dirs.append(Path(d).expanduser())
+    for ld in log_dirs:
+        dirs.append(ld / "heartbeats")
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for d in dirs:
+        s = str(d)
+        if s not in seen:
+            seen.add(s)
+            uniq.append(d)
+    return uniq
+
+
+def context_log_liveness(catalog: dict, root: Path, heartbeat_dirs: list[Path] | None = None) -> dict:
     """agent -> {'date': 'YYYY-MM-DD', 'source': ...} from shared context-log lines.
 
     Liveness is separate from deal events (Jim 2026-12-17): a lane that logs its
@@ -143,6 +174,27 @@ def context_log_liveness(catalog: dict, root: Path) -> dict:
                 prev = out.get(agent)
                 if prev is None or day.isoformat() > prev["date"]:
                     out[agent] = {"date": day.isoformat(), "source": f"context-log {f.name}"}
+    for hd in _heartbeat_dirs(catalog, dirs, heartbeat_dirs):
+        if not hd.is_dir():
+            continue
+        readable = True
+        for f in sorted(hd.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            day_str = _extract_heartbeat_date(data)
+            if not day_str:
+                continue
+            raw_agent = data.get("agent") or data.get("owner") or f.stem
+            agent = name_to_agent.get(_key(raw_agent))
+            if not agent:
+                continue
+            prev = out.get(agent)
+            if prev is None or day_str > prev["date"]:
+                out[agent] = {"date": day_str, "source": f"heartbeat {f.name}"}
     if not readable:
         snap = cov.get("liveness_snapshot")
         sp = (root / snap) if snap else None
@@ -283,12 +335,12 @@ def hygiene(catalog: dict, events: list[dict]) -> list[dict]:
     return [{"raw": r, "canonical": canonical_actor(r, catalog), "events": n} for r, n in sorted(seen.items())]
 
 
-def build_report(root: Path | None = None, now: datetime | None = None, days: int = 3, lookback: int = 7) -> dict:
+def build_report(root: Path | None = None, now: datetime | None = None, days: int = 3, lookback: int = 7, heartbeat_dirs: list[Path] | None = None) -> dict:
     root = root or chase.bus_root()
     now = now or chase.bus_now()
     catalog = json.loads((root / "catalog" / "topics.json").read_text())
     events = load_all_events(root / "events")
-    liveness = context_log_liveness(catalog, root)
+    liveness = context_log_liveness(catalog, root, heartbeat_dirs=heartbeat_dirs)
     rows = agent_rows(catalog, events, now, days, liveness)
     missing = missing_downstream(catalog, events, now, max(lookback, days))
     flags = [r for r in rows if r["status"] in ("SILENT", "NEVER")]
@@ -318,7 +370,7 @@ def render_table(rep: dict) -> str:
         age = "-" if r["age_days"] is None else str(r["age_days"])
         flag = {"SILENT": f"SILENT {r['age_days']}d", "NEVER": "NEVER published"}.get(r["status"], r["status"])
         lines.append(f"{r['agent']:<21} {_fmt_last(r):<19} {age:>4} {r['threshold_days']:>4} {r['events_in_window']:>4} {r['events_total']:>5}  {flag}")
-    lines += ["", "age = days since last real event (business days for FTE Apply); thr = silent_days; "
+    lines += ["", "age = days since last real event (business days for Job Search); thr = silent_days; "
               "bus.test and test=true events are ignored."]
     if rep["missing_downstream"]:
         lines += ["", "Critic PASS with no downstream event past SLA:"]

@@ -1,6 +1,6 @@
 # External CLI agents
 
-Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora. They are not Grok Bot agents: they have no Grok Bot agent id, `publish.py` never DMs them, and they are never flagged silent. They pull the bus via `busctl.py inbox`, and when `bin/bus_router.py` is configured and running (see `examples/router.example.json`), the router can also push wakeups to them via configured adapters (`agy_http`, `herdr_pane`, `cli_oneshot`) while `busctl.py inbox` remains the pull fallback.
+Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora. CLI seats are pushed when the router is up, pull otherwise. They are not Grok Bot agents: they have no Grok Bot agent id, `publish.py` never DMs them directly, and they are never flagged silent. When `bin/bus_router.py` is configured and running (see `examples/router.example.json`), it pushes wakeups via configured adapters (`agy_http`, `herdr_pane`, `cli_oneshot`); `busctl.py inbox` is the pull fallback.
 
 Catalog: `external_actors` in `catalog/topics.json`. Canonical seats stay `Claude Code`, `Antigravity`, and `Grok CLI`, so `claude-code` and `Claude Code` are the same owner for `work.owed`.
 
@@ -34,7 +34,7 @@ Paste one block into the matching Fedora rules file after Jim reviews it. Do not
 ```
 ## Agent bus (startup)
 
-The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. CLI seats are pushed when the router is up, pull otherwise (publish.py never DMs this seat directly).
 Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:
@@ -51,7 +51,7 @@ After a real side effect you did yourself (site.pr_opened, site.deployed, work.o
 ```
 ## Agent bus (startup)
 
-The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. CLI seats are pushed when the router is up, pull otherwise (publish.py never DMs this seat directly).
 Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:
@@ -68,7 +68,7 @@ After a real side effect you did yourself (site.pr_opened, site.deployed, work.o
 ```
 ## Agent bus (startup)
 
-The shared board is ~/Projects/agent-bus. This CLI is pull-only: nobody DMs it.
+The shared board is ~/Projects/agent-bus. CLI seats are pushed when the router is up, pull otherwise (publish.py never DMs this seat directly).
 Main session only: subagents must not run inbox --ack for this seat.
 
 At session start, before acting in a shared repo:

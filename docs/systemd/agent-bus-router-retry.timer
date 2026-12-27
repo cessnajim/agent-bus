@@ -1,9 +1,14 @@
+# Agent-bus router retry + catch-up timer.
+# agent-bus-router.path handles instant delivery when events/*.jsonl changes.
+# This 15-minute timer processes due retries in state/router/failed.json and
+# catches any event published while a path-triggered router run was busy.
 [Unit]
-Description=Check for due agent-bus router retries every minute
+Description=Check for due agent-bus router retries and missed events every 15 minutes
 
 [Timer]
-OnCalendar=*-*-* *:*:00
-AccuracySec=10s
+OnCalendar=*:0/15
+OnUnitActiveSec=15min
+AccuracySec=30s
 Unit=agent-bus-router-retry.service
 
 [Install]
