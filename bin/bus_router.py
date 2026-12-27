@@ -211,10 +211,39 @@ def resolve_targets_detailed(
             raw_targets.append((owner, True))
 
     topic_routes = config.get("topic_routes") or {}
-    for pattern, targets in topic_routes.items():
+    ev_key = str(event.get("idempotency_key", ""))
+
+    def _rule_matches(rule: dict[str, Any]) -> bool:
+        key_suffix = rule.get("key_suffix")
+        if key_suffix and not ev_key.endswith(str(key_suffix)):
+            return False
+        when_refs = rule.get("when_refs")
+        if isinstance(when_refs, dict):
+            for rk, expected in when_refs.items():
+                actual = refs.get(rk)
+                if isinstance(expected, list):
+                    if actual not in expected:
+                        return False
+                elif actual != expected:
+                    return False
+        return True
+
+    for pattern, rule_spec in topic_routes.items():
         if pattern == topic or (pattern.endswith(".*") and topic.startswith(pattern[:-1])):
-            if isinstance(targets, list):
-                raw_targets.extend((str(t), False) for t in targets)
+            if isinstance(rule_spec, dict):
+                if _rule_matches(rule_spec):
+                    targets = rule_spec.get("targets") or []
+                    if isinstance(targets, list):
+                        raw_targets.extend((str(t), False) for t in targets)
+            elif isinstance(rule_spec, list):
+                for item in rule_spec:
+                    if isinstance(item, dict):
+                        if _rule_matches(item):
+                            targets = item.get("targets") or []
+                            if isinstance(targets, list):
+                                raw_targets.extend((str(t), False) for t in targets)
+                    else:
+                        raw_targets.append((str(item), False))
 
     resolved: list[str] = []
     diagnostics: list[DeliveryResult] = []
@@ -304,10 +333,24 @@ def build_prompt(event: dict[str, Any], seat: str) -> str:
         hop = int(refs.get("hop", 0))
     except (TypeError, ValueError):
         hop = 0
-    lines.append(
-        f"Respond by completing the requested action and publishing the resulting event (e.g. work.done) to ~/Projects/agent-bus "
-        f"(pass --ref hop={hop + 1} on any follow-up event)."
-    )
+    if topic == "pcc.bug_reported":
+        bug_id = str(refs.get("bug_id") or "<bug_id>")
+        seat_slug = seat.lower().replace(" ", "-")
+        report_ref = f"~/Projects/agent-bus/{refs['report_path']}" if refs.get("report_path") else "~/Projects/agent-bus/state/pcc_bugs.json"
+        lines.extend([
+            f"Standing authorization (immediate bug fix for PointCloudCraft):",
+            f"1. Read the full redacted report at {report_ref}.",
+            f"2. Claim it: ~/Projects/agent-bus/bin/pcc_bug_bridge.py triage {bug_id} --status in_progress --actor {seat_slug}",
+            f"3. Branch cleanly: wt new fix/{bug_id} --repo ~/Projects/pointcloudcraft",
+            f"4. Write a failing regression test first, implement the minimal fix, and pass cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace -q.",
+            f"5. Push and open a PR on northidaholabs/pointcloudcraft (never commit to main; merging/releasing remain Jim's call).",
+            f"6. Update the ledger: ~/Projects/agent-bus/bin/pcc_bug_bridge.py triage {bug_id} --status fixed --pr <PR_URL> --actor {seat_slug} (or --status triaged --note '<blocker>' if blocked).",
+        ])
+    else:
+        lines.append(
+            f"Respond by completing the requested action and publishing the resulting event (e.g. work.done) to ~/Projects/agent-bus "
+            f"(pass --ref hop={hop + 1} on any follow-up event)."
+        )
     return "\n".join(lines)
 
 

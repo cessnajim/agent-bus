@@ -58,9 +58,18 @@ _SECRET_RE = re.compile(
     r"|\bsk_(?:live|test)_[A-Za-z0-9._-]+"
     r"|\bAKIA[A-Z0-9]{16}\b"
     r"|(?i:\b(?:api_key|apikey|token|access_token|secret)=[A-Za-z0-9._-]+)"
+    r"|(?<![A-Za-z0-9])[0-9a-fA-F]{64}(?![A-Za-z0-9])"
 )
-_HOME_PATH_RE = re.compile(
-    r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[\\/][Uu]sers[\\/][A-Za-z0-9._-]+)"
+_FULL_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(\[<=]))(?:"
+    r"(?:/home/|/Users/|/mnt/|/media/|/Volumes/|/tmp/|/var/|/opt/|/srv/|/data/|/root/|/etc/|/projects/|/workspace/)[^\s\"'`<>|;,)\]]+"
+    r"|~/[^\s\"'`<>|;,)\]]+"
+    r"|[A-Za-z]:[\\/][^\s\"'`<>|;,)\]]+"
+    r"|\\\\[^\s\"'`<>|;,)\]]+"
+    r")"
+)
+_DATA_EXT_RE = re.compile(
+    r"(?i:(?:^|(?<=[\s\"'`(\[<=]))[^\s\"'`<>|;,)\]]+\.(?:las|laz|copc|ply|e57|tzf|dxf|dwg|tif|tiff|dzt|dt1|rd3|xyz|csv|nilm|onnx|json))(?=[\s\"'`<>|;,)\].:]|$)"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -93,10 +102,19 @@ class S3ObjectReader:
 
 
 def redact_text(text: str) -> tuple[str, bool, bool]:
-    paths_hit = bool(_HOME_PATH_RE.search(text))
+    paths_hit = bool(_FULL_PATH_RE.search(text) or _DATA_EXT_RE.search(text))
     secrets_hit = bool(_SECRET_RE.search(text) or _EMAIL_RE.search(text))
     cleaned = _SECRET_RE.sub("<REDACTED_SECRET>", text)
-    cleaned = _HOME_PATH_RE.sub("<HOME>", cleaned)
+    cleaned = _FULL_PATH_RE.sub(
+        lambda m: "<PATH>" + (m.group(0)[-1] if m.group(0).endswith((".", ":")) else ""),
+        cleaned,
+    )
+    cleaned = _DATA_EXT_RE.sub(
+        lambda m: m.group(0)
+        if m.group(0).startswith(("http://", "https://")) or m.group(0) == "<PATH>"
+        else "<PATH>",
+        cleaned,
+    )
     cleaned = _EMAIL_RE.sub("<REDACTED_EMAIL>", cleaned)
     return cleaned, paths_hit, secrets_hit
 
@@ -174,59 +192,12 @@ def _publish_event(
     return json.loads(proc.stdout)
 
 
-def _maybe_create_github_issue(entry: dict[str, Any], report: dict[str, Any] | None) -> str | None:
-    title = f"[Bug]: {str(entry.get('title') or '')[:120]}"
-    body_lines = [
-        f"**Bug ID:** `{entry.get('bug_id')}`",
-        f"**Severity:** `{entry.get('severity')}`",
-        f"**Component:** `{entry.get('component')}`",
-        f"**App Version:** `{entry.get('app_version') or 'unknown'}`",
-        f"**Source:** `{entry.get('source')}`",
-        f"**Occurrences:** `{entry.get('occurrences', 1)}`",
-        "",
-        "## Description",
-        str((report or {}).get("description") or entry.get("title") or ""),
-    ]
-    if report and report.get("repro_steps"):
-        body_lines.extend(["", "## Reproduction Steps"])
-        for idx, step in enumerate(report["repro_steps"], 1):
-            body_lines.append(f"{idx}. {step}")
-    if report and report.get("error_message"):
-        body_lines.extend(["", "## Error Message", "```", str(report["error_message"]), "```"])
-    proc = subprocess.run(
-        [
-            "gh",
-            "issue",
-            "create",
-            "-R",
-            GITHUB_REPO,
-            "--label",
-            "bug",
-            "--label",
-            "agent-reported",
-            "--title",
-            title,
-            "--body",
-            "\n".join(body_lines),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        return None
-    url = (proc.stdout or "").strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
-    return url if url.startswith("https://") else None
-
-
 def sync_from_reader(
     reader: ObjectReader,
     root: Path,
     *,
     index_key: str = DEFAULT_INDEX_KEY,
     go: bool = False,
-    create_github_issue: bool = False,
-    issue_creator: Any = None,
 ) -> dict[str, Any]:
     raw_idx = reader.get_bytes(index_key)
     if raw_idx is None:
@@ -239,6 +210,8 @@ def sync_from_reader(
     bstate_file = bridge_state_path(root)
     bstate = _load_json(bstate_file, {"watermarks": {}})
     watermarks: dict[str, int] = dict(bstate.get("watermarks") or {})
+    existing_state = _load_json(state_path(root), {})
+    existing_bugs = existing_state.get("bugs") if isinstance(existing_state.get("bugs"), dict) else {}
     rdir = reports_dir(root)
     published: list[dict[str, Any]] = []
     skipped = 0
@@ -268,17 +241,17 @@ def sync_from_reader(
                     report_obj = parsed
                     _atomic_write_json(local_report_path, report_obj)
 
-        gh_issue = entry.get("github_issue")
-        if go and is_new and create_github_issue and not gh_issue:
-            fn = issue_creator or _maybe_create_github_issue
-            gh_issue = fn(entry, report_obj)
+        prev_row = existing_bugs.get(bug_id) if (not is_new and isinstance(existing_bugs.get(bug_id), dict)) else {}
+        status = str(prev_row.get("status") or entry.get("status") or "new")
+        severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
+        gh_issue = prev_row.get("github_issue") or entry.get("github_issue")
 
         refs: dict[str, Any] = {
             "bug_id": bug_id,
-            "severity": str(entry.get("severity") or "medium"),
+            "severity": severity,
             "component": str(entry.get("component") or "other"),
             "title": str(entry.get("title") or "")[:140],
-            "status": str(entry.get("status") or "new"),
+            "status": status,
             "source": str(entry.get("source") or "external_cli"),
             "occurrences": occ,
         }
@@ -325,7 +298,6 @@ def cmd_sync(args: argparse.Namespace) -> int:
         root,
         index_key=args.index_key,
         go=args.go,
-        create_github_issue=args.create_github_issue,
     )
     print(json.dumps(result, indent=2))
     return 0
@@ -541,7 +513,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--index-key", default=DEFAULT_INDEX_KEY)
     p_sync.add_argument("--region", default=DEFAULT_REGION)
     p_sync.add_argument("--go", action="store_true", help="Actually archive reports and publish bus events")
-    p_sync.add_argument("--create-github-issue", action="store_true", help="Create labeled GH issues for new bugs")
     p_sync.set_defaults(func=cmd_sync)
 
     p_rep = sub.add_parser("report", help="File a redacted internal-agent bug report directly on the bus")

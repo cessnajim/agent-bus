@@ -655,12 +655,22 @@ def apply_pcc_bug_row(cur: dict, refs: dict, event: dict, key: str, actor: str) 
     except (TypeError, ValueError):
         new_occ = 1
 
+    is_occ_bump = key.startswith(f"pcc-bug-{bid}-occ-")
+    prev_status = prev.get("status")
+    preserve_triage = bool(prev) and is_occ_bump and prev_status not in (None, "", "new")
+    status = str(prev_status) if preserve_triage else str(refs.get("status") or prev_status or "new")
+    severity = (
+        str(prev.get("severity") or refs.get("severity") or "medium")
+        if preserve_triage
+        else str(refs.get("severity") or prev.get("severity") or "medium")
+    )
+
     row: dict = {
         "bug_id": bid,
-        "severity": str(refs.get("severity") or prev.get("severity") or "medium"),
+        "severity": severity,
         "component": str(refs.get("component") or prev.get("component") or "other"),
         "title": str(refs.get("title") or prev.get("title") or ""),
-        "status": str(refs.get("status") or prev.get("status") or "new"),
+        "status": status,
         "source": str(refs.get("source") or prev.get("source") or "external_cli"),
         "occurrences": max(prev_occ, new_occ, 1),
         "first_seen_at": prev.get("first_seen_at") or ts,
