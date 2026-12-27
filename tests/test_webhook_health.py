@@ -180,17 +180,15 @@ def test_rate_deferred_entries_are_not_reported_as_failures(tmp_path: Path, monk
         })
         for i in range(4)
     ]
-    (tmp_path / "events" / "2026-12-27.jsonl").write_text("
-".join(rows) + "
-")
+    (tmp_path / "events" / "2026-12-27.jsonl").write_text(chr(10).join(rows) + chr(10))
 
     monkeypatch.setenv("GROK_BOT_WEBHOOK_URL", "https://hooks.example.test/tok")
     config = {
         "seats": {
-            "Grok Bot": {"adapters": ["webhook"], "url_env": "GROK_BOT_WEBHOOK_URL"},
-            "Job Search": {"relay_via": "Grok Bot"},
+            "Grok Bot": {"adapter": "webhook", "url_env": "GROK_BOT_WEBHOOK_URL", "max_wakes_per_window": 2, "window_seconds": 300},
+            "Job Search": {"relay_via": "Grok Bot", "adapter": "webhook", "agent_id": "job-search-test-id", "max_wakes_per_window": 2, "window_seconds": 300},
         },
-        "rate_limit": {"window_seconds": 300, "max_wakes_per_window": 2},
+        "defaults": {"max_wakes_per_window": 2, "window_seconds": 300},
     }
     cfg_path = tmp_path / "router.json"
     cfg_path.write_text(json.dumps(config))
@@ -223,7 +221,7 @@ def test_old_dead_letter_does_not_alert_forever(tmp_path: Path):
     failed = tmp_path / "failed.json"
     failed.write_text(json.dumps({
         "entries": {
-            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": old_ep, "last_detail": "HTTP 503"},
+            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": "2026-12-24T08:00:00-08:00", "last_detail": "HTTP 503"},
             "recent_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": recent_ep, "last_detail": "HTTP 503"},
         }
     }))
@@ -234,7 +232,7 @@ def test_old_dead_letter_does_not_alert_forever(tmp_path: Path):
     # When only the old dead letter exists, health is OK
     failed.write_text(json.dumps({
         "entries": {
-            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": old_ep, "last_detail": "HTTP 503"},
+            "old_dl": {"seat": "Grok Bot", "status": "dead_letter", "attempts": 4, "updated_at": "2026-12-24T08:00:00-08:00", "last_detail": "HTTP 503"},
         }
     }))
     rep2 = webhook_health.check_health(failed_path=failed, config_path=cfg, now_epoch=now_ep, dead_letter_max_age_hours=48.0)
