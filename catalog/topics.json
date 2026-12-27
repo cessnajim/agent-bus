@@ -1445,7 +1445,8 @@
         "work_id",
         "pr",
         "receipt_sha256",
-        "report_path"
+        "report_path",
+        "triaged_by"
       ],
       "ref_enums": {
         "severity": [

@@ -10,6 +10,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -28,7 +29,6 @@ SCHEMA_VERSION = "pcc.bug_report.v1"
 DEFAULT_BUCKET = "nil-corridor-396608804448"
 DEFAULT_INDEX_KEY = "bugs/pcc/index.json"
 DEFAULT_REGION = "us-east-2"
-GITHUB_REPO = "northidaholabs/pointcloudcraft"
 SEVERITIES = ("blocker", "high", "medium", "low")
 SEVERITY_RANK = {s: idx for idx, s in enumerate(SEVERITIES)}
 COMPONENTS = (
@@ -62,8 +62,9 @@ _SECRET_RE = re.compile(
 )
 _FULL_PATH_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s\"'`(\[<=]))(?:"
-    r"(?:/home/|/Users/|/mnt/|/media/|/Volumes/|/tmp/|/var/|/opt/|/srv/|/data/|/root/|/etc/|/projects/|/workspace/)[^\s\"'`<>|;,)\]]+"
+    r"(?i:file://[^\s\"'`<>|;,)\]]+)"
     r"|~/[^\s\"'`<>|;,)\]]+"
+    r"|/(?!(?:api/corridor(?:/|$)))[A-Za-z0-9._-]+/[^\s\"'`<>|;,)\]]+"
     r"|[A-Za-z]:[\\/][^\s\"'`<>|;,)\]]+"
     r"|\\\\[^\s\"'`<>|;,)\]]+"
     r")"
@@ -208,16 +209,33 @@ def sync_from_reader(
         raise ValueError("Bug index 'bugs' field must be a list")
 
     bstate_file = bridge_state_path(root)
-    bstate = _load_json(bstate_file, {"watermarks": {}})
+    bstate = _load_json(bstate_file, {"watermarks": {}, "synced_archives": []})
     watermarks: dict[str, int] = dict(bstate.get("watermarks") or {})
+    synced_archives: list[str] = [str(k) for k in (bstate.get("synced_archives") or [])]
     existing_state = _load_json(state_path(root), {})
     existing_bugs = existing_state.get("bugs") if isinstance(existing_state.get("bugs"), dict) else {}
     rdir = reports_dir(root)
     published: list[dict[str, Any]] = []
     skipped = 0
 
-    for entry in bugs:
-        if not isinstance(entry, dict) or not entry.get("bug_id"):
+    all_entries: list[dict[str, Any]] = []
+    raw_arch_keys = idx_doc.get("archive_keys") if isinstance(idx_doc.get("archive_keys"), list) else []
+    new_archives: list[str] = []
+    for ak in raw_arch_keys:
+        arch_key = str(ak).strip()
+        if not arch_key or arch_key in synced_archives:
+            continue
+        raw_arch = reader.get_bytes(arch_key)
+        if raw_arch is None:
+            continue
+        arch_doc = json.loads(raw_arch.decode("utf-8"))
+        if isinstance(arch_doc, dict) and isinstance(arch_doc.get("bugs"), list):
+            all_entries.extend(b for b in arch_doc["bugs"] if isinstance(b, dict))
+            new_archives.append(arch_key)
+    all_entries.extend(b for b in bugs if isinstance(b, dict))
+
+    for entry in all_entries:
+        if not entry.get("bug_id"):
             continue
         bug_id = str(entry["bug_id"])
         occ = int(entry.get("occurrences") or 1)
@@ -242,8 +260,16 @@ def sync_from_reader(
                     _atomic_write_json(local_report_path, report_obj)
 
         prev_row = existing_bugs.get(bug_id) if (not is_new and isinstance(existing_bugs.get(bug_id), dict)) else {}
-        status = str(prev_row.get("status") or entry.get("status") or "new")
-        severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
+        prev_status = str(prev_row.get("status") or "")
+        if not is_new and prev_status == "fixed":
+            status = "new"
+            severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
+        elif not is_new and prev_status in ("wontfix", "duplicate", "in_progress", "triaged"):
+            status = prev_status
+            severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
+        else:
+            status = str(entry.get("status") or "new")
+            severity = str(entry.get("severity") or "medium")
         gh_issue = prev_row.get("github_issue") or entry.get("github_issue")
 
         refs: dict[str, Any] = {
@@ -278,6 +304,11 @@ def sync_from_reader(
 
     if go:
         bstate["watermarks"] = watermarks
+        if new_archives:
+            for ak in new_archives:
+                if ak not in synced_archives:
+                    synced_archives.append(ak)
+            bstate["synced_archives"] = synced_archives[-200:]
         bstate["updated_at"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         _atomic_write_json(bstate_file, bstate)
 
@@ -390,6 +421,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     }
     if args.receipt_sha256:
         refs["receipt_sha256"] = args.receipt_sha256
+    if args.hop and args.hop > 0:
+        refs["hop"] = int(args.hop)
     res = _publish_event(
         root,
         actor="pcc-bug-bridge",
@@ -410,37 +443,53 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_triage(args: argparse.Namespace) -> int:
     root = bus_root()
-    sp = state_path(root)
-    state = _load_json(sp, {})
-    bugs = state.get("bugs") if isinstance(state.get("bugs"), dict) else {}
-    existing = bugs.get(args.bug_id)
-    if not isinstance(existing, dict):
-        raise SystemExit(f"unknown bug_id {args.bug_id!r} in {sp}")
+    lock_path = root / "state" / "pcc_bugs" / ".claim.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        sp = state_path(root)
+        state = _load_json(sp, {})
+        bugs = state.get("bugs") if isinstance(state.get("bugs"), dict) else {}
+        existing = bugs.get(args.bug_id)
+        if not isinstance(existing, dict):
+            raise SystemExit(f"unknown bug_id {args.bug_id!r} in {sp}")
+        if (
+            args.status == "in_progress"
+            and existing.get("status") == "in_progress"
+            and not args.force
+        ):
+            print(
+                f"error: bug {args.bug_id!r} is already claimed (status=in_progress); pass --force to override",
+                file=sys.stderr,
+            )
+            return 2
 
-    refs: dict[str, Any] = {
-        "bug_id": args.bug_id,
-        "severity": args.severity or str(existing.get("severity") or "medium"),
-        "component": str(existing.get("component") or "other"),
-        "title": str(existing.get("title") or ""),
-        "status": args.status,
-        "source": str(existing.get("source") or "external_cli"),
-        "occurrences": int(existing.get("occurrences") or 1),
-    }
-    for field in ("fingerprint", "app_version", "reporter_agent", "s3_key", "receipt_sha256", "report_path"):
-        if existing.get(field):
-            refs[field] = existing[field]
-    if args.pr:
-        refs["pr"] = args.pr
-    if args.github_issue:
-        refs["github_issue"] = args.github_issue
-    if args.work_id:
-        refs["work_id"] = args.work_id
+        refs: dict[str, Any] = {
+            "bug_id": args.bug_id,
+            "severity": args.severity or str(existing.get("severity") or "medium"),
+            "component": str(existing.get("component") or "other"),
+            "title": str(existing.get("title") or ""),
+            "status": args.status,
+            "source": str(existing.get("source") or "external_cli"),
+            "occurrences": int(existing.get("occurrences") or 1),
+            "triaged_by": args.actor,
+        }
+        for field in ("fingerprint", "app_version", "reporter_agent", "s3_key", "receipt_sha256", "report_path"):
+            if existing.get(field):
+                refs[field] = existing[field]
+        if args.pr:
+            refs["pr"] = args.pr
+        if args.github_issue:
+            refs["github_issue"] = args.github_issue
+        if args.work_id:
+            refs["work_id"] = args.work_id
 
-    tag = f"{args.bug_id}-status-{args.status}"
-    if args.pr:
-        tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
-    note = (args.note or f"Triage by {args.actor}: {args.bug_id} -> {args.status}")[:400]
-    res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-bug-{tag}", refs=refs, note=note)
+        # Use pcc-triage- prefix so `triage <id> --status new` never matches auto-fix `pcc-bug-pcc-*-new`.
+        tag = f"{args.bug_id}-{args.status}"
+        if args.pr:
+            tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
+        note = (args.note or f"Triage by {args.actor}: {args.bug_id} -> {args.status}")[:400]
+        res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-triage-{tag}", refs=refs, note=note)
     print(
         json.dumps(
             {
@@ -526,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--error", default="")
     p_rep.add_argument("--app-version", default="0.6.0")
     p_rep.add_argument("--receipt-sha256", default="")
+    p_rep.add_argument("--hop", type=int, default=0, help="Router hop count (pass N+1 for follow-up bugs)")
     p_rep.set_defaults(func=cmd_report)
 
     p_tri = sub.add_parser("triage", help="Update bug status on the bus")
@@ -537,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--github-issue", default="")
     p_tri.add_argument("--work-id", default="")
     p_tri.add_argument("--note", default="")
+    p_tri.add_argument("--force", action="store_true", help="Allow overriding an existing in_progress claim")
     p_tri.set_defaults(func=cmd_triage)
 
     p_list = sub.add_parser("list", help="List tracked PointCloudCraft bugs")

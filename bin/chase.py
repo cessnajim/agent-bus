@@ -656,14 +656,17 @@ def apply_pcc_bug_row(cur: dict, refs: dict, event: dict, key: str, actor: str) 
         new_occ = 1
 
     is_occ_bump = key.startswith(f"pcc-bug-{bid}-occ-")
-    prev_status = prev.get("status")
-    preserve_triage = bool(prev) and is_occ_bump and prev_status not in (None, "", "new")
-    status = str(prev_status) if preserve_triage else str(refs.get("status") or prev_status or "new")
-    severity = (
-        str(prev.get("severity") or refs.get("severity") or "medium")
-        if preserve_triage
-        else str(refs.get("severity") or prev.get("severity") or "medium")
-    )
+    prev_status = str(prev.get("status") or "") if prev else ""
+    if prev and is_occ_bump and prev_status == "fixed":
+        # Recurrence after a fix reopens the bug so real regressions are never swallowed.
+        status = "new"
+        severity = str(prev.get("severity") or refs.get("severity") or "medium")
+    elif prev and is_occ_bump and prev_status in ("wontfix", "duplicate", "in_progress", "triaged"):
+        status = prev_status
+        severity = str(prev.get("severity") or refs.get("severity") or "medium")
+    else:
+        status = str(refs.get("status") or prev_status or "new")
+        severity = str(refs.get("severity") or prev.get("severity") or "medium")
 
     row: dict = {
         "bug_id": bid,
