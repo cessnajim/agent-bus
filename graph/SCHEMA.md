@@ -1,67 +1,48 @@
-# Agent graph schema (v1, 2026-11-01)
+# Agent Graph (in-memory SQLite)
 
-A Neo4j 5 Community graph derived **only** from the agent bus (`events/*.jsonl`, `catalog/topics.json`) plus a snapshot of the Jim asks queue. The bus is still the source of truth: the graph is read-only for agents and can be rebuilt from scratch at any time (`graph/load_bus.py --rebuild`).
+An in-memory SQLite database built on the fly from the agent bus (`events/*.jsonl`, `catalog/topics.json`) plus an optional snapshot of the Jim asks queue. The bus is the sole source of truth: every `graphq.py` invocation reads the current log directly with zero staleness, zero external dependencies (Python stdlib `sqlite3` only), zero credentials, and no background container or timer.
 
-## Running pieces (Fedora, user `jim`, rootless podman)
-| Piece | What |
+## Running
+
+- Named queries: `$AGENT_BUS_ROOT/bin/graphq.py list`, then `graphq.py <name> [--param k=v] [--json]`.
+- Ad hoc read-only SQL: `graphq.py --sql 'SELECT label, count(*) AS n FROM subjects GROUP BY label'` (`PRAGMA query_only = ON`).
+- `--cypher` was retired along with Neo4j; passing it exits with a message pointing to `--sql`.
+- Optional overrides: `--bus-root PATH` (default `$AGENT_BUS_ROOT`), `--asks PATH` (default `~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl`).
+- Health/counts check: `python3 graph/load_bus.py [--bus-root PATH]`.
+
+## Schema
+
+| Table | Purpose |
 |---|---|
-| `agent-graph.service` | Quadlet `~/.config/containers/systemd/agent-graph.container` (copy in `graph/systemd/`). Container `agent-graph`, image `neo4j:5-community`, bound to `127.0.0.1:7474` (browser) and `127.0.0.1:7687` (bolt) only. Heap 512m-1G, page cache 512m. Data in `~/.local/share/agent-graph/data`. Restarts always, starts at boot (linger is on). |
-| `agent-graph-load.timer` | Runs `agent-graph-load.service` (`graph/load_bus.py --quiet`) 3 min after boot, then every 15 min. Last run summary: `~/.local/share/agent-graph/last_load.json`. |
-| Credentials | `~/.config/agent-graph/credentials` (0600, `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`). `neo4j.env` (0600) feeds the container. Never print or copy them. |
-| Python | venv `~/.local/share/agent-graph/venv` (neo4j driver). Scripts re-exec into it automatically. |
-| Asks snapshot | `~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl`, a copy of the box file `/workspace/jim-asks/queue.jsonl` (the queue lives on the Grok Bot box, not Fedora). Refresh by copying it over; the loader mirrors whatever snapshot is there. |
+| `events` | Every bus event (`uid = sha1(topic|key|ts)`), with `subject_label`, `subject_uid`, and `next_uid` forming per-subject `NEXT` chains. |
+| `subjects` | Single polymorphic table for all event subjects (`Job`, `Asset`, `Post`, `AssetBatch`, `Prospect`, `Opportunity`, `Expense`, `CertWeek`, `Finding`, `Trip`, `AdobeReview`). |
+| `applications` | Derived FTE application lifecycle (`submitted`, `rejected`, `parked`, `not_submitted`) + `application_cv_versions`, `application_reject_reasons`, `application_park_reasons`. |
+| `critic_reviews` | Writing Critic PASS records linked to their `events` and `subjects` rows. |
+| `agents`, `topics`, `topic_publishers`, `topic_subscribers`, `topic_must_act` | Roster and catalog v8 wiring (`kind`: `agent`, `system`, `flow`). |
+| `asks` | Current snapshot of the Jim asks queue (`waiting_on_jim = 1` for `open`/`waiting-essays`/`pending`). |
+| `days`, `companies`, `cv_versions`, `reject_reasons`, `park_reasons`, `vendors`, `entities` | Lookup dimensions (used by `graph_counts` and ad hoc SQL). |
 
-## Nodes
-| Label | Key | From | Main properties |
-|---|---|---|---|
-| `Event` | `uid` = sha1(topic, idempotency_key, ts)[:20] | every bus line | topic, domain, key, ts, epoch, day (file date), occurred_at, actor (canonical), raw_actor, note, test, backfill, lane, company, role, status, refs_json, delta_json, file, line |
-| `Agent` | `name` | actors, catalog publishers/subscribers/must_act, coverage block, asks, external_actors | kind (`agent`/`system`/`flow`), agent_id, silent_days, quiet_ok, weekdays_only, external, pull_only, never_dm |
-| `Topic` | `name` | catalog topics + any topic seen on the bus | in_catalog, domain, description, required_refs, state_file |
-| `Day` | `date` | event file names | |
-| `Company` | `name` | refs.company on FTE + critic.pass events | |
-| `Job` | `uid` = company-slug + "\|" + posting id | fte.* and job critic.pass events | role, source_id, ats. Posting id = UUID if present, else longest 4+ digit run (so `gh5465434008` = `5465434008`), else role slug (or the id learned from another event with the same company+role) |
-| `Application` | `uid` = Job uid | fte.submit / fte.reject / fte.park / fte.hold_cleared | status (`submitted`, `rejected`, `parked`, `not_submitted`), submitted_on, submitted_epoch, ats, cv_variant, reject_type, rejected_epoch, park_reason, park_status, critic_passes |
-| `CVVersion` | `name` | fte.submit refs.cv_variant | |
-| `CriticReview` | `uid` = Event uid | critic.pass, critic.pass.outbound | result (`PASS`; the bus has no fail topic), lane, packet_path, epoch |
-| `RejectReason` | `name` | fte.reject refs.reject_type (default `unspecified`) | |
-| `ParkReason` | `name` | fte.park refs.reason | |
-| `Asset` | `uid` | critic.pass.outbound refs.asset; master-CV critic passes | name, kind (lane or `cv_master`) |
-| `Post` | `uid` | social.post (critic_key or key minus date), youtube.published (video_id) | channel, name, status, url |
-| `AssetBatch` | `uid` = batch_id | assets.ready, adobe.batch_submitted | theme, for |
-| `AdobeReview` | `uid` = date | adobe.review_logged, adobe.reject_reasons_captured | |
-| `Prospect` | `uid` = slug | shop.exclusive_draft_ready / shop.exclusive_sent refs.prospect | name (emails stay only inside Event.refs_json) |
-| `Opportunity` | `uid` = network + id | catalant.pitch_submitted, marketplace.pitch_submitted | network, name, rate, band |
-| `Expense` | `uid` = idempotency_key | expense.logged | amount, vendor, entity, status, occurred_at |
-| `Vendor`, `Entity` | `name` | expense.logged | |
-| `CertWeek` | `uid` = week | ui.cert_filed | claim |
-| `Finding` | `uid` = key | seo.audit | site, finding, status, owner |
-| `Trip` | `uid` | travel.* refs.trip | |
-| `Ask` | `uid` = queue id or sha1(ts, agent, text) | Jim asks queue snapshot | agent, ask (first 500 chars), status, urgent, epoch, answered_at, owner_confirmed |
+## Deduplicated policy queries
 
-## Relationships
-| Pattern | Meaning |
-|---|---|
-| `(Agent)-[:PUBLISHED]->(Event)` | who published it |
-| `(Event)-[:IN_TOPIC]->(Topic)`, `(Event)-[:ON_DAY]->(Day)`, `(Day)-[:NEXT]->(Day)` | time and topic spine |
-| `(Event)-[:ABOUT]->(Job / Application / Asset / Post / AssetBatch / Prospect / Opportunity / Expense / CertWeek / Finding / Trip / AdobeReview)` | the work item |
-| `(Event)-[:NEXT {subject, subject_label}]->(Event)` | next event on the same work item (rebuilt each load, so backfills slot in) |
-| `(Job)-[:AT]->(Company)`, `(Application)-[:FOR]->(Job)`, `(Application)-[:USED_CV]->(CVVersion)` | apply structure |
-| `(Application)-[:REJECTED_BY {reject_type, ts}]->(Company)`, `(Application)-[:REJECTED_FOR]->(RejectReason)` | outcome |
-| `(Application)-[:PARKED_FOR {status, ts}]->(ParkReason)` | park history |
-| `(Event)-[:RECORDS]->(CriticReview)-[:PASSED]->(Job / Asset)`, `(Agent)-[:REVIEWED]->(CriticReview)` | Critic gate |
-| `(Expense)-[:PAID_TO]->(Vendor)`, `(Expense)-[:BILLED_TO]->(Entity)` | money out |
-| `(Finding)-[:OWNED_BY]->(Agent)` | SEO finding owner |
-| `(Ask)-[:ASKED_BY]->(Agent)`, `(Ask)-[:WAITING_ON]->(Agent {name:'Jim'})` | asks queue; WAITING_ON only while status is open |
-| `(Agent)-[:CAN_PUBLISH]->(Topic)`, `(Agent)-[:SUBSCRIBES]->(Topic)`, `(Topic)-[:MUST_ACT]->(Agent)` | catalog wiring (rebuilt each load) |
+Three queries delegate to the canonical policy helpers in `bin/buscov.py` and `bin/chase.py` so liveness and stall rules live in one place:
 
-## Not in the bus yet (so not in the graph)
-- No reply / recruiter screen / interview / offer topic: apply outcomes are only `rejected` or silence.
-- No `critic.fail` topic: Critic fails show only as repeat passes on the same item (`critic_rework`).
-- No revenue / payment-received topic (GLG, Dialectica, Catalant pay, shop orders: `shop.order_received` has 0 events).
-- Expert-network calls, Idaho UI cert answers beyond `ui.cert_filed`, and Jim asks live outside the bus (asks only via the snapshot).
-- `cv_variant` is logged on 31 of 110 submits and `ats` on 65.
+- `agents_silent` -> `bin/buscov.py` (`agent_rows`, `context_log_liveness`, `weekdays_only`, `opportunity_driven`, `on_request`, `exempt`, `snooze_until`).
+- `critic_pass_not_submitted` -> `bin/chase.py` (`is_submit_ready_pass`, `non_agent_submit_pass_reason`, `companies_compatible`, `roles_compatible`, `canonical_source_id`).
+- `stalls` -> `bin/chase.py` (catalog `chase` rules, `is_master_cv_pass`, `non_agent_submit_pass_reason`, `_trigger_cleared`).
 
-## Use
-- Agents: `$AGENT_BUS_ROOT/bin/graphq.py list`, then `graphq.py <name> [--param k=v] [--json]`. Read-only.
-- Humans: Neo4j Browser at http://127.0.0.1:7474 on Fedora (user `neo4j`, password in the credentials file).
-- Query catalog: `graph/queries.cypher`.
+Query catalog: `graph/queries.sql`.
+
+## Retiring the legacy Neo4j host setup
+
+After merging this change and pulling `main` on Fedora, stop and remove the legacy Neo4j quadlet, timer, venv, data, and credentials:
+
+```bash
+systemctl --user disable --now agent-graph-load.timer agent-graph-load.service agent-graph.service
+rm -f ~/.config/systemd/user/agent-graph-load.timer ~/.config/systemd/user/agent-graph-load.service ~/.config/containers/systemd/agent-graph.container
+systemctl --user daemon-reload
+podman rm -f agent-graph 2>/dev/null || true
+podman rmi docker.io/library/neo4j:5-community 2>/dev/null || true
+rm -rf ~/.local/share/agent-graph/{data,logs,venv,last_load.json,load.lock} ~/.config/agent-graph
+```
+
+Keep `~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl` if `asks_waiting_on_jim` is still used.

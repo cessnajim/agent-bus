@@ -1,38 +1,49 @@
 #!/usr/bin/env python3
-"""Load the agent bus into the agent-graph Neo4j (idempotent, safe to re-run).
+"""Build the agent graph in-memory in SQLite from the agent bus (stdlib only).
 
 Reads (never writes) $AGENT_BUS_ROOT/events/*.jsonl and catalog/topics.json, plus an
-optional Jim asks queue snapshot (jsonl). Every node is MERGEd on a stable uid, so a
-re-run changes nothing unless the bus changed. Event uid = sha1(topic|idempotency_key|ts).
+optional Jim asks queue snapshot (jsonl). Zero external dependencies, zero credentials,
+zero staleness. Event uid = sha1(topic|idempotency_key|ts).
 
-Usage: load_bus.py [--asks PATH] [--quiet] [--rebuild]
-Env:   AGENT_BUS_ROOT, AGENT_GRAPH_CREDENTIALS (default ~/.config/agent-graph/credentials),
+Usage: load_bus.py [--bus-root PATH] [--asks PATH] [--quiet]
+Env:   AGENT_BUS_ROOT,
        AGENT_GRAPH_ASKS (default ~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl)
 """
-import argparse, datetime as dt, fcntl, hashlib, json, os, re, sys, time
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
 from pathlib import Path
 
-VENV_PY = Path("~/.local/share/agent-graph/venv/bin/python").expanduser()
-try:
-    from neo4j import GraphDatabase
-except ImportError:
-    if VENV_PY.exists() and Path(sys.executable) != VENV_PY:
-        os.execv(str(VENV_PY), [str(VENV_PY), *sys.argv])
-    raise
-
 ROOT = Path(os.environ.get("AGENT_BUS_ROOT", Path(__file__).resolve().parents[1]))
-CRED = Path(os.environ.get("AGENT_GRAPH_CREDENTIALS", "~/.config/agent-graph/credentials")).expanduser()
 ASKS = Path(os.environ.get("AGENT_GRAPH_ASKS", "~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl")).expanduser()
-STATE_DIR = Path("~/.local/share/agent-graph").expanduser()
 
 JOB_TOPICS = {"fte.submit", "fte.reject", "fte.park", "fte.hold_cleared"}
-APP_STATUS = {"fte.submit": "submitted", "fte.reject": "rejected", "fte.park": "parked", "fte.hold_cleared": "hold_cleared"}
-ROSTER = ["Admin", "Job Search", "Writing Critic", "Unemployment", "Travel & Personal", "Books", "Consulting",
-          "Social Media", "Content Studio", "OAWJ Shop", "Ops", "North Idaho Labs", "NatureNet", "Markets", "Jim",
-          "Claude Code", "Antigravity", "Grok CLI"]
-KNOWN_IDS = {"Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd", "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
-             "Writing Critic": "80f6148a-faf0-4d35-96b5-d9047389209a", "Unemployment": "b31aa760-294c-437c-82fe-9be43ebeff0c",
-             "Consulting": "dd0ab463-c048-4751-87c7-68b6f041d6d9"}  # v8: catalog "agents" holds the full map
+APP_STATUS = {
+    "fte.submit": "submitted",
+    "fte.reject": "rejected",
+    "fte.park": "parked",
+    "fte.hold_cleared": "hold_cleared",
+}
+ROSTER = [
+    "Admin", "Job Search", "Writing Critic", "Unemployment", "Travel & Personal", "Books", "Consulting",
+    "Social Media", "Content Studio", "OAWJ Shop", "Ops", "North Idaho Labs", "NatureNet", "Markets", "Jim",
+    "Claude Code", "Antigravity", "Grok CLI",
+]
+KNOWN_IDS = {
+    "Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
+    "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
+    "Writing Critic": "80f6148a-faf0-4d35-96b5-d9047389209a",
+    "Unemployment": "b31aa760-294c-437c-82fe-9be43ebeff0c",
+    "Consulting": "dd0ab463-c048-4751-87c7-68b6f041d6d9",
+}
 
 
 def _akey(n):
@@ -50,23 +61,14 @@ def canon_actor(aliases, name, catalog=None):
         if _akey(a) == k:
             return v
     catalog = catalog or {}
-    for slug, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
+    for slug_name, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
         if not isinstance(meta, dict):
             continue
-        seat = meta.get("seat") or slug
-        keys = {_akey(slug), _akey(seat), *(_akey(a) for a in (meta.get("aliases") or []))}
+        seat = meta.get("seat") or slug_name
+        keys = {_akey(slug_name), _akey(seat), *(_akey(a) for a in (meta.get("aliases") or []))}
         if k in keys:
             return seat
     return name
-
-
-def creds():
-    out = {}
-    for line in CRED.read_text().splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
 
 
 def slug(s):
@@ -102,9 +104,13 @@ def is_master(refs):
     return c in ("master", "masters") or "master" in str(refs.get("source_id", "")).lower() or refs.get("lane") == "master"
 
 
-def read_events(aliases, catalog=None):
+def read_events(aliases, catalog=None, root=None):
+    base = Path(root) if root is not None else ROOT
     rows = []
-    for f in sorted((ROOT / "events").glob("*.jsonl")):
+    events_dir = base / "events"
+    if not events_dir.exists():
+        return rows
+    for f in sorted(events_dir.glob("*.jsonl")):
         for n, line in enumerate(f.read_text().splitlines(), 1):
             line = line.strip()
             if not line:
@@ -120,15 +126,23 @@ def read_events(aliases, catalog=None):
             topic = e.get("topic") or "unknown"
             rows.append({
                 "uid": h(topic, e.get("idempotency_key"), e.get("ts")),
-                "topic": topic, "domain": topic.split(".")[0], "key": e.get("idempotency_key"),
-                "ts": e.get("ts"), "epoch": ts.timestamp() if ts else None,
-                "day": f.stem, "occurred_at": str(refs.get("occurred_at") or f.stem)[:10],
-                "actor": actor, "raw_actor": e.get("actor"), "note": e.get("note"),
+                "topic": topic,
+                "domain": topic.split(".")[0],
+                "key": e.get("idempotency_key"),
+                "ts": e.get("ts"),
+                "epoch": ts.timestamp() if ts else None,
+                "day": f.stem,
+                "occurred_at": str(refs.get("occurred_at") or f.stem)[:10],
+                "actor": actor,
+                "raw_actor": e.get("actor"),
+                "note": e.get("note"),
                 "test": bool(refs.get("test")) or topic == "bus.test",
                 "backfill": bool(refs.get("backfill")),
-                "refs": refs, "refs_json": json.dumps(refs, sort_keys=True, default=str),
+                "refs": refs,
+                "refs_json": json.dumps(refs, sort_keys=True, default=str),
                 "delta_json": json.dumps(e.get("state_delta") or {}, sort_keys=True, default=str),
-                "file": f.name, "line": n,
+                "file": f.name,
+                "line": n,
             })
     rows.sort(key=lambda r: (r["epoch"] or 0, r["file"], r["line"]))
     return rows
@@ -137,22 +151,25 @@ def read_events(aliases, catalog=None):
 ROLE_SID = {}  # (company_slug, role_slug) -> sid, learned from events that carry a source_id
 
 
-def learn_role_sids(rows):
+def learn_role_sids(rows, role_sid=None):
+    target = ROLE_SID if role_sid is None else role_sid
     for r in rows:
         refs = r["refs"]
         if refs.get("company") and refs.get("role") and refs.get("source_id") not in (None, ""):
-            ROLE_SID.setdefault((slug(refs["company"]), slug(refs["role"])), norm_sid(refs["source_id"]))
+            target.setdefault((slug(refs["company"]), slug(refs["role"])), norm_sid(refs["source_id"]))
+    return target
 
 
-def subject_for(r):
+def subject_for(r, role_sid=None):
     """(label, uid, props) of the main thing an event is about, or None."""
     t, refs = r["topic"], r["refs"]
+    rsid = ROLE_SID if role_sid is None else role_sid
     if t in JOB_TOPICS or (t == "critic.pass" and refs.get("company") and not is_master(refs)):
         if refs.get("source_id") not in (None, ""):
             sid = norm_sid(refs["source_id"])
         else:
-            sid = ROLE_SID.get((slug(refs.get("company", "")), slug(refs.get("role", ""))), slug(refs.get("role", "")))
-        return ("Job", f"{slug(refs.get('company',''))}|{sid}", {})
+            sid = rsid.get((slug(refs.get("company", "")), slug(refs.get("role", ""))), slug(refs.get("role", "")))
+        return ("Job", f"{slug(refs.get('company', ''))}|{sid}", {})
     if t == "critic.pass":
         return ("Asset", "cv|" + slug(refs.get("role", "master"))[:80], {"name": refs.get("role"), "kind": "cv_master"})
     if t == "critic.pass.outbound":
@@ -168,13 +185,31 @@ def subject_for(r):
         return ("Prospect", slug(refs.get("prospect", "")), {"name": refs.get("prospect")})
     if t in ("catalant.pitch_submitted", "marketplace.pitch_submitted"):
         net = refs.get("network") or "Catalant"
-        return ("Opportunity", f"{slug(net)}|{refs.get('opportunity_id')}", {"network": net, "name": refs.get("title") or refs.get("role"), "rate": refs.get("rate"), "band": refs.get("band")})
+        return (
+            "Opportunity",
+            f"{slug(net)}|{refs.get('opportunity_id')}",
+            {"network": net, "name": refs.get("title") or refs.get("role"), "rate": refs.get("rate"), "band": refs.get("band")},
+        )
     if t == "expense.logged":
-        return ("Expense", r["key"], {"amount": refs.get("amount"), "vendor": refs.get("vendor"), "entity": refs.get("entity"), "status": refs.get("status"), "occurred_at": refs.get("occurred_at")})
+        return (
+            "Expense",
+            r["key"],
+            {
+                "amount": refs.get("amount"),
+                "vendor": refs.get("vendor"),
+                "entity": refs.get("entity"),
+                "status": refs.get("status"),
+                "occurred_at": refs.get("occurred_at"),
+            },
+        )
     if t == "ui.cert_filed":
         return ("CertWeek", str(refs.get("week")), {"claim": refs.get("claim")})
     if t == "seo.audit":
-        return ("Finding", r["key"], {"site": refs.get("site"), "finding": str(refs.get("finding"))[:300], "status": refs.get("status"), "owner": refs.get("owner")})
+        return (
+            "Finding",
+            r["key"],
+            {"site": refs.get("site"), "finding": str(refs.get("finding"))[:300], "status": refs.get("status"), "owner": refs.get("owner")},
+        )
     if t.startswith("travel."):
         return ("Trip", slug(refs.get("trip", "")), {"name": refs.get("trip")})
     if t == "adobe.review_logged" or t == "adobe.reject_reasons_captured":
@@ -192,190 +227,517 @@ def clean_agents(names):
     return out
 
 
-SCHEMA = [
-    "CREATE CONSTRAINT IF NOT EXISTS FOR (n:Event) REQUIRE n.uid IS UNIQUE",
-    *[f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:{l}) REQUIRE n.uid IS UNIQUE" for l in
-      ["Job", "Application", "Asset", "Post", "AssetBatch", "Prospect", "Opportunity", "Expense", "CertWeek",
-       "Finding", "Trip", "AdobeReview", "CriticReview", "Ask"]],
-    *[f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:{l}) REQUIRE n.name IS UNIQUE" for l in
-      ["Agent", "Topic", "Company", "CVVersion", "RejectReason", "ParkReason", "Vendor", "Entity"]],
-    "CREATE CONSTRAINT IF NOT EXISTS FOR (n:Day) REQUIRE n.date IS UNIQUE",
-    "CREATE INDEX IF NOT EXISTS FOR (n:Event) ON (n.topic)",
-    "CREATE INDEX IF NOT EXISTS FOR (n:Event) ON (n.epoch)",
-]
+SQLITE_SCHEMA = """
+CREATE TABLE agents (
+    name TEXT PRIMARY KEY,
+    kind TEXT,
+    agent_id TEXT,
+    silent_days INTEGER,
+    quiet_ok TEXT,
+    weekdays_only INTEGER,
+    snooze_until TEXT,
+    exempt INTEGER DEFAULT 0,
+    on_request INTEGER DEFAULT 0,
+    opportunity_driven INTEGER DEFAULT 0,
+    system INTEGER,
+    external INTEGER DEFAULT 0,
+    pull_only INTEGER DEFAULT 0,
+    never_dm INTEGER DEFAULT 0
+);
+CREATE TABLE topics (
+    name TEXT PRIMARY KEY,
+    description TEXT,
+    domain TEXT,
+    state_file TEXT,
+    in_catalog INTEGER DEFAULT 0
+);
+CREATE TABLE topic_publishers (
+    agent TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    PRIMARY KEY (agent, topic)
+);
+CREATE TABLE topic_subscribers (
+    agent TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    PRIMARY KEY (agent, topic)
+);
+CREATE TABLE topic_must_act (
+    topic TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    PRIMARY KEY (topic, agent)
+);
+CREATE TABLE days (
+    date TEXT PRIMARY KEY
+);
+CREATE TABLE events (
+    uid TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    domain TEXT,
+    key TEXT,
+    ts TEXT,
+    epoch REAL,
+    day TEXT,
+    occurred_at TEXT,
+    actor TEXT NOT NULL,
+    raw_actor TEXT,
+    note TEXT,
+    test INTEGER DEFAULT 0,
+    backfill INTEGER DEFAULT 0,
+    refs_json TEXT,
+    delta_json TEXT,
+    file TEXT,
+    line INTEGER,
+    lane TEXT,
+    company TEXT,
+    role TEXT,
+    status TEXT,
+    subject_label TEXT,
+    subject_uid TEXT,
+    next_uid TEXT
+);
+CREATE INDEX idx_events_topic ON events(topic);
+CREATE INDEX idx_events_epoch ON events(epoch);
+CREATE INDEX idx_events_actor ON events(actor);
+CREATE INDEX idx_events_next ON events(next_uid);
+
+CREATE TABLE subjects (
+    label TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    name TEXT,
+    role TEXT,
+    source_id TEXT,
+    ats TEXT,
+    company TEXT,
+    kind TEXT,
+    channel TEXT,
+    url TEXT,
+    theme TEXT,
+    for_target TEXT,
+    network TEXT,
+    rate TEXT,
+    band TEXT,
+    amount TEXT,
+    vendor TEXT,
+    entity TEXT,
+    status TEXT,
+    occurred_at TEXT,
+    claim TEXT,
+    site TEXT,
+    finding TEXT,
+    owner TEXT,
+    last_epoch REAL,
+    PRIMARY KEY (label, uid)
+);
+CREATE INDEX idx_subjects_label ON subjects(label);
+CREATE INDEX idx_subjects_company ON subjects(company);
+
+CREATE TABLE companies (name TEXT PRIMARY KEY);
+CREATE TABLE cv_versions (name TEXT PRIMARY KEY);
+CREATE TABLE reject_reasons (name TEXT PRIMARY KEY);
+CREATE TABLE park_reasons (name TEXT PRIMARY KEY);
+CREATE TABLE vendors (name TEXT PRIMARY KEY);
+CREATE TABLE entities (name TEXT PRIMARY KEY);
+
+CREATE TABLE applications (
+    uid TEXT PRIMARY KEY,
+    job_uid TEXT NOT NULL,
+    status TEXT,
+    submitted_on TEXT,
+    submitted_epoch REAL,
+    ats TEXT,
+    cv_variant TEXT,
+    rejected_on TEXT,
+    reject_type TEXT,
+    rejected_epoch REAL,
+    park_status TEXT,
+    park_reason TEXT,
+    park_epoch REAL,
+    critic_passes INTEGER DEFAULT 0
+);
+CREATE INDEX idx_apps_status ON applications(status);
+CREATE INDEX idx_apps_job ON applications(job_uid);
+
+CREATE TABLE application_cv_versions (
+    app_uid TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (app_uid, name)
+);
+CREATE TABLE application_reject_reasons (
+    app_uid TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (app_uid, reason)
+);
+CREATE TABLE application_park_reasons (
+    app_uid TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT,
+    ts TEXT,
+    PRIMARY KEY (app_uid, reason)
+);
+
+CREATE TABLE critic_reviews (
+    uid TEXT PRIMARY KEY,
+    event_uid TEXT NOT NULL,
+    subject_label TEXT NOT NULL,
+    subject_uid TEXT NOT NULL,
+    result TEXT,
+    lane TEXT,
+    ts TEXT,
+    epoch REAL,
+    packet_path TEXT,
+    reviewer TEXT
+);
+CREATE INDEX idx_cr_subject ON critic_reviews(subject_label, subject_uid);
+
+CREATE TABLE asks (
+    uid TEXT PRIMARY KEY,
+    ts TEXT,
+    epoch REAL,
+    agent TEXT,
+    status TEXT,
+    status_raw TEXT,
+    urgent INTEGER DEFAULT 0,
+    ask TEXT,
+    answered_at TEXT,
+    owner_confirmed TEXT,
+    id TEXT,
+    waiting_on_jim INTEGER DEFAULT 0
+);
+"""
 
 
-def load(tx_run, rows, catalog, asks):
-    run = tx_run
-    # Catalog: topics, agents, wiring
+def _register_functions(conn: sqlite3.Connection, now_epoch: float) -> None:
+    def _regexp(pattern, value):
+        if value is None or pattern is None:
+            return 0
+        return 1 if re.search(pattern, str(value)) is not None else 0
+
+    def _iso_week(epoch):
+        if epoch is None:
+            return None
+        return dt.datetime.fromtimestamp(int(epoch), tz=dt.timezone.utc).isocalendar().week
+
+    today_str = dt.datetime.fromtimestamp(now_epoch, tz=dt.timezone.utc).date().isoformat()
+    conn.create_function("regexp", 2, _regexp)
+    conn.create_function("iso_week", 1, _iso_week)
+    conn.create_function("now_epoch", 0, lambda: now_epoch)
+    conn.create_function("today_utc", 0, lambda: today_str)
+
+
+def _str_or_none(v):
+    if v is None:
+        return None
+    return str(v) if isinstance(v, (dict, list)) else v
+
+
+def load_into_sqlite(conn: sqlite3.Connection, rows: list[dict], catalog: dict, asks: list[dict], role_sid: dict | None = None) -> None:
+    cur = conn.cursor()
+    cur.executescript(SQLITE_SCHEMA)
+
+    # 1. Catalog: agents, topics, wiring
     topics = catalog.get("topics", {})
     cov = (catalog.get("coverage") or {}).get("agents", {})
     ext_by_seat = {}
-    for slug, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
+    for slug_name, meta in ((catalog.get("external_actors") or {}).get("actors") or {}).items():
         if isinstance(meta, dict) and meta.get("seat"):
             ext_by_seat[meta["seat"]] = meta
+
     for name in set(ROSTER) | set(cov) | set((catalog.get("agents") or {})):
         a = cov.get(name, {})
         ext = ext_by_seat.get(name) or {}
         agent_id = None if ext else ((catalog.get("agents") or {}).get(name) or KNOWN_IDS.get(name))
-        run("MERGE (a:Agent {name:$n}) SET a.agent_id=$id, a.silent_days=$sd, a.quiet_ok=$q, a.weekdays_only=$w, a.snooze_until=$sn, a.exempt=$ex, a.on_request=$orq, a.opportunity_driven=$od, a.system=false, a.external=$ext, a.pull_only=$po, a.never_dm=$nd",
-            ex=bool(a.get("exempt")), orq=bool(a.get("on_request") or ext.get("silent_exempt")), od=bool(a.get("opportunity_driven")), n=name, id=agent_id, sd=a.get("silent_days"), q=a.get("quiet_ok"), w=a.get("weekdays_only"), sn=a.get("snooze_until"),
-            ext=bool(ext), po=bool(ext.get("pull_only")), nd=bool(ext.get("never_dm")))
+        cur.execute(
+            """INSERT INTO agents (name, agent_id, silent_days, quiet_ok, weekdays_only, snooze_until,
+                                   exempt, on_request, opportunity_driven, system, external, pull_only, never_dm)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET
+                   agent_id=excluded.agent_id, silent_days=excluded.silent_days, quiet_ok=excluded.quiet_ok,
+                   weekdays_only=excluded.weekdays_only, snooze_until=excluded.snooze_until,
+                   exempt=excluded.exempt, on_request=excluded.on_request,
+                   opportunity_driven=excluded.opportunity_driven, system=0,
+                   external=excluded.external, pull_only=excluded.pull_only, never_dm=excluded.never_dm""",
+            (
+                name, agent_id, a.get("silent_days"), a.get("quiet_ok"),
+                1 if a.get("weekdays_only") else (0 if a.get("weekdays_only") is not None else None),
+                a.get("snooze_until"),
+                1 if a.get("exempt") else 0,
+                1 if (a.get("on_request") or ext.get("silent_exempt")) else 0,
+                1 if a.get("opportunity_driven") else 0,
+                1 if ext else 0,
+                1 if ext.get("pull_only") else 0,
+                1 if ext.get("never_dm") else 0,
+            ),
+        )
+
     for name in (catalog.get("coverage") or {}).get("system_actors", []):
-        run("MERGE (a:Agent {name:$n}) SET a.system=true", n=name)
-    run("MATCH (:Agent)-[r:SUBSCRIBES|CAN_PUBLISH]->(:Topic) DELETE r")
-    run("MATCH (:Topic)-[r:MUST_ACT]->(:Agent) DELETE r")
+        cur.execute(
+            "INSERT INTO agents (name, system) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET system=1",
+            (name,),
+        )
+
     for tname, meta in topics.items():
-        run("MERGE (t:Topic {name:$n}) SET t.description=$d, t.domain=$dom, t.required_refs=$rr, t.state_file=$sf, t.in_catalog=true",
-            n=tname, d=meta.get("description"), dom=tname.split(".")[0], rr=meta.get("required_refs", []), sf=meta.get("state_file"))
-        for rel, key in (("CAN_PUBLISH", "publishers"), ("SUBSCRIBES", "subscribers")):
+        cur.execute(
+            """INSERT INTO topics (name, description, domain, state_file, in_catalog)
+               VALUES (?, ?, ?, ?, 1)
+               ON CONFLICT(name) DO UPDATE SET
+                   description=excluded.description, domain=excluded.domain,
+                   state_file=excluded.state_file, in_catalog=1""",
+            (tname, meta.get("description"), tname.split(".")[0], meta.get("state_file")),
+        )
+        for tbl, key in (("topic_publishers", "publishers"), ("topic_subscribers", "subscribers")):
             for ag in clean_agents(meta.get(key, [])):
-                run(f"MATCH (t:Topic {{name:$t}}) MERGE (a:Agent {{name:$a}}) MERGE (a)-[:{rel}]->(t)", t=tname, a=ag)
+                cur.execute("INSERT OR IGNORE INTO agents (name) VALUES (?)", (ag,))
+                cur.execute(f"INSERT OR IGNORE INTO {tbl} (agent, topic) VALUES (?, ?)", (ag, tname))
         for ag in clean_agents(meta.get("must_act", [])):
-            if True:
-                run("MATCH (t:Topic {name:$t}) MERGE (a:Agent {name:$a}) MERGE (t)-[:MUST_ACT]->(a)", t=tname, a=ag)
+            cur.execute("INSERT OR IGNORE INTO agents (name) VALUES (?)", (ag,))
+            cur.execute("INSERT OR IGNORE INTO topic_must_act (topic, agent) VALUES (?, ?)", (tname, ag))
 
-    days = sorted({r["day"] for r in rows})
-    for d in days:
-        run("MERGE (:Day {date:$d})", d=d)
-    for a, b in zip(days, days[1:]):
-        run("MATCH (a:Day {date:$a}),(b:Day {date:$b}) MERGE (a)-[:NEXT]->(b)", a=a, b=b)
+    # 2. Days
+    for d in sorted({r["day"] for r in rows}):
+        cur.execute("INSERT OR IGNORE INTO days (date) VALUES (?)", (d,))
 
-    subjects = {}
+    # 3. Events, subjects, applications, critic reviews
+    subjects_chain: dict[tuple[str, str], list[str]] = {}
+    app_events: dict[str, list[tuple[float, str]]] = {}
+
     for r in rows:
         refs = r["refs"]
-        run("""MERGE (e:Event {uid:$uid})
-               SET e.topic=$topic, e.domain=$domain, e.key=$key, e.ts=$ts, e.epoch=$epoch, e.day=$day,
-                   e.occurred_at=$occurred_at, e.actor=$actor, e.raw_actor=$raw_actor, e.note=$note, e.test=$test,
-                   e.backfill=$backfill, e.refs_json=$refs_json, e.delta_json=$delta_json, e.file=$file, e.line=$line,
-                   e.lane=$lane, e.company=$company, e.role=$role, e.status=$status
-               MERGE (a:Agent {name:$actor})
-               MERGE (a)-[:PUBLISHED]->(e)
-               MERGE (t:Topic {name:$topic}) ON CREATE SET t.in_catalog=false, t.domain=$domain
-               MERGE (e)-[:IN_TOPIC]->(t)
-               WITH e MATCH (d:Day {date:$day}) MERGE (e)-[:ON_DAY]->(d)""",
-            **{k: v for k, v in r.items() if k != "refs"}, lane=refs.get("lane"),
-            company=refs.get("company") or refs.get("prospect"), role=refs.get("role"), status=refs.get("status"))
-        subj = subject_for(r)
+        subj = subject_for(r, role_sid=role_sid)
+        slabel, suid, sprops = subj if subj else (None, None, {})
+
+        cur.execute("INSERT OR IGNORE INTO agents (name) VALUES (?)", (r["actor"],))
+        cur.execute(
+            "INSERT OR IGNORE INTO topics (name, domain, in_catalog) VALUES (?, ?, 0)",
+            (r["topic"], r["domain"]),
+        )
+        cur.execute(
+            """INSERT INTO events (uid, topic, domain, key, ts, epoch, day, occurred_at, actor, raw_actor,
+                                   note, test, backfill, refs_json, delta_json, file, line,
+                                   lane, company, role, status, subject_label, subject_uid)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(uid) DO UPDATE SET
+                   topic=excluded.topic, domain=excluded.domain, key=excluded.key, ts=excluded.ts,
+                   epoch=excluded.epoch, day=excluded.day, occurred_at=excluded.occurred_at,
+                   actor=excluded.actor, raw_actor=excluded.raw_actor, note=excluded.note,
+                   test=excluded.test, backfill=excluded.backfill, refs_json=excluded.refs_json,
+                   delta_json=excluded.delta_json, file=excluded.file, line=excluded.line,
+                   lane=excluded.lane, company=excluded.company, role=excluded.role, status=excluded.status,
+                   subject_label=excluded.subject_label, subject_uid=excluded.subject_uid""",
+            (
+                r["uid"], r["topic"], r["domain"], r["key"], r["ts"], r["epoch"], r["day"],
+                r["occurred_at"], r["actor"], r["raw_actor"], r["note"],
+                1 if r["test"] else 0, 1 if r["backfill"] else 0,
+                r["refs_json"], r["delta_json"], r["file"], r["line"],
+                refs.get("lane"), refs.get("company") or refs.get("prospect"),
+                refs.get("role"), refs.get("status"), slabel, suid,
+            ),
+        )
+
         if not subj:
             continue
-        label, suid, props = subj
-        props = {k: (str(v) if isinstance(v, (dict, list)) else v) for k, v in props.items() if v is not None}
-        run(f"MATCH (e:Event {{uid:$e}}) MERGE (s:{label} {{uid:$s}}) SET s += $p MERGE (e)-[:ABOUT]->(s)", e=r["uid"], s=suid, p=props)
-        subjects.setdefault((label, suid), []).append(r["uid"])
+
+        subjects_chain.setdefault((slabel, suid), []).append(r["uid"])
+
+        # Upsert polymorphic subject row
+        cur.execute("INSERT OR IGNORE INTO subjects (label, uid) VALUES (?, ?)", (slabel, suid))
+        prop_map = {
+            "name": sprops.get("name"),
+            "kind": sprops.get("kind"),
+            "channel": sprops.get("channel"),
+            "url": sprops.get("url"),
+            "theme": sprops.get("theme"),
+            "for_target": sprops.get("for"),
+            "network": sprops.get("network"),
+            "rate": sprops.get("rate"),
+            "band": sprops.get("band"),
+            "amount": sprops.get("amount"),
+            "vendor": sprops.get("vendor"),
+            "entity": sprops.get("entity"),
+            "status": sprops.get("status"),
+            "occurred_at": sprops.get("occurred_at"),
+            "claim": sprops.get("claim"),
+            "site": sprops.get("site"),
+            "finding": sprops.get("finding"),
+            "owner": sprops.get("owner"),
+        }
+        updates = {k: _str_or_none(v) for k, v in prop_map.items() if v is not None}
+        if updates:
+            set_clause = ", ".join(f"{k}=?" for k in updates)
+            cur.execute(f"UPDATE subjects SET {set_clause} WHERE label=? AND uid=?", (*updates.values(), slabel, suid))
+
         t = r["topic"]
-        if label == "Job":
-            run("""MATCH (j:Job {uid:$s}) SET j.role=coalesce(j.role,$role), j.source_id=coalesce(j.source_id,$sid), j.ats=coalesce($ats,j.ats)
-                   MERGE (c:Company {name:$company}) MERGE (j)-[:AT]->(c)""",
-                s=suid, role=refs.get("role"), sid=str(refs.get("source_id", "")), ats=refs.get("ats"), company=str(refs.get("company")).strip())
+        if slabel == "Job":
+            company = str(refs.get("company")).strip()
+            cur.execute("INSERT OR IGNORE INTO companies (name) VALUES (?)", (company,))
+            cur.execute(
+                """UPDATE subjects
+                   SET role=coalesce(role, ?),
+                       source_id=coalesce(source_id, ?),
+                       ats=coalesce(?, ats),
+                       company=?
+                   WHERE label='Job' AND uid=?""",
+                (refs.get("role"), str(refs.get("source_id", "")), refs.get("ats"), company, suid),
+            )
             if t == "critic.pass":
-                run("""MATCH (e:Event {uid:$e}), (j:Job {uid:$s})
-                       MERGE (cr:CriticReview {uid:$e}) SET cr.result='PASS', cr.lane=coalesce($lane,'fte'), cr.ts=$ts, cr.epoch=$epoch, cr.packet_path=$pp
-                       MERGE (e)-[:RECORDS]->(cr) MERGE (cr)-[:PASSED]->(j)
-                       MERGE (w:Agent {name:$actor}) MERGE (w)-[:REVIEWED]->(cr)""",
-                    e=r["uid"], s=suid, lane=refs.get("lane"), ts=r["ts"], epoch=r["epoch"], pp=refs.get("packet_path"), actor=r["actor"])
+                cur.execute(
+                    """INSERT INTO critic_reviews (uid, event_uid, subject_label, subject_uid, result, lane, ts, epoch, packet_path, reviewer)
+                       VALUES (?, ?, 'Job', ?, 'PASS', ?, ?, ?, ?, ?)
+                       ON CONFLICT(uid) DO UPDATE SET
+                           result='PASS', lane=excluded.lane, ts=excluded.ts, epoch=excluded.epoch,
+                           packet_path=excluded.packet_path, reviewer=excluded.reviewer""",
+                    (r["uid"], r["uid"], suid, refs.get("lane") or "fte", r["ts"], r["epoch"], refs.get("packet_path"), r["actor"]),
+                )
             else:
-                run("""MATCH (e:Event {uid:$e}), (j:Job {uid:$s})
-                       MERGE (ap:Application {uid:$s}) MERGE (ap)-[:FOR]->(j) MERGE (e)-[:ABOUT]->(ap)""", e=r["uid"], s=suid)
+                cur.execute("INSERT OR IGNORE INTO applications (uid, job_uid) VALUES (?, ?)", (suid, suid))
+                if t in JOB_TOPICS:
+                    app_events.setdefault(suid, []).append((r["epoch"] or 0.0, t))
                 if t == "fte.submit":
-                    run("""MATCH (ap:Application {uid:$s})
-                           SET ap.submitted_on=coalesce($so, ap.submitted_on, $day), ap.submitted_epoch=coalesce(ap.submitted_epoch,$epoch),
-                               ap.ats=coalesce($ats, ap.ats), ap.cv_variant=coalesce($cv, ap.cv_variant)
-                           WITH ap WHERE $cv IS NOT NULL MERGE (cv:CVVersion {name:$cv}) MERGE (ap)-[:USED_CV]->(cv)""",
-                        s=suid, so=refs.get("submitted_on"), day=r["day"], epoch=r["epoch"], ats=refs.get("ats"), cv=refs.get("cv_variant"))
+                    cv = refs.get("cv_variant")
+                    cur.execute(
+                        """UPDATE applications
+                           SET submitted_on=coalesce(?, submitted_on, ?),
+                               submitted_epoch=coalesce(submitted_epoch, ?),
+                               ats=coalesce(?, ats),
+                               cv_variant=coalesce(?, cv_variant)
+                           WHERE uid=?""",
+                        (refs.get("submitted_on"), r["day"], r["epoch"], refs.get("ats"), cv, suid),
+                    )
+                    if cv is not None:
+                        cur.execute("INSERT OR IGNORE INTO cv_versions (name) VALUES (?)", (cv,))
+                        cur.execute("INSERT OR IGNORE INTO application_cv_versions (app_uid, name) VALUES (?, ?)", (suid, cv))
                 elif t == "fte.reject":
-                    run("""MATCH (ap:Application {uid:$s})-[:FOR]->(:Job)-[:AT]->(c:Company)
-                           SET ap.rejected_on=coalesce($ro, $day), ap.reject_type=coalesce($rt, ap.reject_type, 'unspecified'), ap.rejected_epoch=$epoch
-                           MERGE (ap)-[x:REJECTED_BY]->(c) SET x.reject_type=$rt, x.ts=$ts
-                           MERGE (rr:RejectReason {name:coalesce($rt,'unspecified')}) MERGE (ap)-[:REJECTED_FOR]->(rr)""",
-                        s=suid, ro=refs.get("rejected_on") or refs.get("lost_on"), day=r["day"], rt=refs.get("reject_type"), epoch=r["epoch"], ts=r["ts"])
+                    ro = refs.get("rejected_on") or refs.get("lost_on")
+                    rt = refs.get("reject_type")
+                    rr_name = rt if rt is not None else "unspecified"
+                    cur.execute(
+                        """UPDATE applications
+                           SET rejected_on=coalesce(?, ?),
+                               reject_type=coalesce(?, reject_type, 'unspecified'),
+                               rejected_epoch=?
+                           WHERE uid=?""",
+                        (ro, r["day"], rt, r["epoch"], suid),
+                    )
+                    cur.execute("INSERT OR IGNORE INTO reject_reasons (name) VALUES (?)", (rr_name,))
+                    cur.execute("INSERT OR IGNORE INTO application_reject_reasons (app_uid, reason) VALUES (?, ?)", (suid, rr_name))
                 elif t == "fte.park":
-                    run("""MATCH (ap:Application {uid:$s}) SET ap.park_status=$st, ap.park_reason=$rs, ap.park_epoch=$epoch
-                           MERGE (pr:ParkReason {name:coalesce($rs,'other')}) MERGE (ap)-[x:PARKED_FOR]->(pr) SET x.status=$st, x.ts=$ts""",
-                        s=suid, st=refs.get("status"), rs=refs.get("reason"), epoch=r["epoch"], ts=r["ts"])
+                    st = refs.get("status")
+                    rs = refs.get("reason")
+                    pr_name = rs if rs is not None else "other"
+                    cur.execute(
+                        """UPDATE applications
+                           SET park_status=?, park_reason=?, park_epoch=?
+                           WHERE uid=?""",
+                        (st, rs, r["epoch"], suid),
+                    )
+                    cur.execute("INSERT OR IGNORE INTO park_reasons (name) VALUES (?)", (pr_name,))
+                    cur.execute(
+                        """INSERT INTO application_park_reasons (app_uid, reason, status, ts)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(app_uid, reason) DO UPDATE SET status=excluded.status, ts=excluded.ts""",
+                        (suid, pr_name, st, r["ts"]),
+                    )
         elif t in ("critic.pass", "critic.pass.outbound"):
-            run("""MATCH (e:Event {uid:$e}), (s {uid:$s}) WHERE $label IN labels(s)
-                   MERGE (cr:CriticReview {uid:$e}) SET cr.result='PASS', cr.lane=$lane, cr.ts=$ts, cr.epoch=$epoch, cr.packet_path=$pp
-                   MERGE (e)-[:RECORDS]->(cr) MERGE (cr)-[:PASSED]->(s)
-                   MERGE (w:Agent {name:$actor}) MERGE (w)-[:REVIEWED]->(cr)""",
-                e=r["uid"], s=suid, label=label, lane=refs.get("lane") or ("master" if label == "Asset" else None),
-                ts=r["ts"], epoch=r["epoch"], pp=refs.get("packet_path"), actor=r["actor"])
-        elif label == "Expense":
-            run("""MATCH (x:Expense {uid:$s}) MERGE (v:Vendor {name:$v}) MERGE (n:Entity {name:$n})
-                   MERGE (x)-[:PAID_TO]->(v) MERGE (x)-[:BILLED_TO]->(n)""", s=suid, v=str(refs.get("vendor")), n=str(refs.get("entity")))
-        elif label == "Finding" and refs.get("owner"):
-            run("MATCH (f:Finding {uid:$s}) MERGE (a:Agent {name:$o}) MERGE (f)-[:OWNED_BY]->(a)", s=suid, o=str(refs["owner"]))
-        elif label == "Post" and r["topic"] == "social.post":
-            run("MATCH (p:Post {uid:$s}) SET p.status=$st, p.last_epoch=$ep", s=suid, st=refs.get("status"), ep=r["epoch"])
+            lane = refs.get("lane") or ("master" if slabel == "Asset" else None)
+            cur.execute(
+                """INSERT INTO critic_reviews (uid, event_uid, subject_label, subject_uid, result, lane, ts, epoch, packet_path, reviewer)
+                   VALUES (?, ?, ?, ?, 'PASS', ?, ?, ?, ?, ?)
+                   ON CONFLICT(uid) DO UPDATE SET
+                       result='PASS', lane=excluded.lane, ts=excluded.ts, epoch=excluded.epoch,
+                       packet_path=excluded.packet_path, reviewer=excluded.reviewer""",
+                (r["uid"], r["uid"], slabel, suid, lane, r["ts"], r["epoch"], refs.get("packet_path"), r["actor"]),
+            )
+        elif slabel == "Expense":
+            v = str(refs.get("vendor"))
+            ent = str(refs.get("entity"))
+            cur.execute("INSERT OR IGNORE INTO vendors (name) VALUES (?)", (v,))
+            cur.execute("INSERT OR IGNORE INTO entities (name) VALUES (?)", (ent,))
+            cur.execute("UPDATE subjects SET vendor=?, entity=? WHERE label='Expense' AND uid=?", (v, ent, suid))
+        elif slabel == "Finding" and refs.get("owner"):
+            cur.execute("INSERT OR IGNORE INTO agents (name) VALUES (?)", (str(refs["owner"]),))
+        elif slabel == "Post" and t == "social.post":
+            cur.execute("UPDATE subjects SET status=?, last_epoch=? WHERE label='Post' AND uid=?", (refs.get("status"), r["epoch"], suid))
 
-    # NEXT chains per subject: rebuilt each run so late backfills slot in correctly
-    run("MATCH (:Event)-[n:NEXT]->(:Event) DELETE n")
-    for (label, suid), uids in subjects.items():
-        for a, b in zip(uids, uids[1:]):
-            run("MATCH (a:Event {uid:$a}),(b:Event {uid:$b}) MERGE (a)-[n:NEXT {subject:$s}]->(b) SET n.subject_label=$l",
-                a=a, b=b, s=suid, l=label)
+    # 4. NEXT chains per subject (dedupe uids to prevent self-loops on duplicate events)
+    for (_label, _suid), uids in subjects_chain.items():
+        deduped = list(dict.fromkeys(uids))
+        for a, b in zip(deduped, deduped[1:]):
+            cur.execute("UPDATE events SET next_uid=? WHERE uid=?", (b, a))
 
-    # Derived application status (latest lifecycle event wins; rejection is terminal)
-    run("""MATCH (ap:Application)<-[:ABOUT]-(e:Event) WHERE e.topic IN $t
-           WITH ap, e ORDER BY e.epoch WITH ap, collect(e.topic) AS ts
-           SET ap.status = CASE WHEN 'fte.reject' IN ts THEN 'rejected'
-                                WHEN 'fte.submit' IN ts THEN 'submitted'
-                                WHEN ts[-1]='fte.park' AND ap.park_status='open' THEN 'parked'
-                                ELSE 'not_submitted' END""", t=list(JOB_TOPICS))
-    run("""MATCH (ap:Application)-[:FOR]->(j:Job) OPTIONAL MATCH (cr:CriticReview)-[:PASSED]->(j)
-           WITH ap, count(cr) AS n SET ap.critic_passes=n""")
+    # 5. Derived application status (latest lifecycle event wins; rejection is terminal)
+    for app_uid, ev_list in app_events.items():
+        ev_list.sort(key=lambda x: x[0])
+        topics_seq = [t for _, t in ev_list]
+        park_status = cur.execute("SELECT park_status FROM applications WHERE uid=?", (app_uid,)).fetchone()[0]
+        if "fte.reject" in topics_seq:
+            status = "rejected"
+        elif "fte.submit" in topics_seq:
+            status = "submitted"
+        elif topics_seq and topics_seq[-1] == "fte.park" and park_status == "open":
+            status = "parked"
+        else:
+            status = "not_submitted"
+        cur.execute("UPDATE applications SET status=? WHERE uid=?", (status, app_uid))
 
+    cur.execute(
+        """UPDATE applications
+           SET critic_passes = (
+               SELECT count(*) FROM critic_reviews cr
+               WHERE cr.subject_label = 'Job' AND cr.subject_uid = applications.job_uid
+           )"""
+    )
 
-
-    # Jim asks queue snapshot
+    # 6. Jim asks queue snapshot
     if asks:
-        run("MERGE (:Agent {name:'Jim'})")
-        run("MATCH (:Ask)-[w:WAITING_ON]->(:Agent) DELETE w")
+        cur.execute("INSERT OR IGNORE INTO agents (name) VALUES ('Jim')")
         aliases = (catalog.get("coverage") or {}).get("actor_aliases", {})
-        seen = []
         for a in asks:
-            # the queue has three row shapes: {agent, ask}, {from, q|question}, {asker, q}
             who = a.get("agent") or a.get("from") or a.get("asker")
             who = canon_actor(aliases, who)
             text = a.get("ask") or a.get("q") or a.get("question") or a.get("topic") or ""
-            a = {**a, "agent": who, "ask": text, "urgent": bool(a.get("urgent")) or a.get("priority") == "urgent"}
+            urgent = bool(a.get("urgent")) or a.get("priority") == "urgent"
             uid = a.get("id") or h(a.get("ts"), who, str(text)[:120])
-            seen.append(uid)
             ts = parse_ts(a.get("ts"))
             st = str(a.get("status", "")).split(":")[0].split(" ")[0]
-            run("""MERGE (k:Ask {uid:$uid}) SET k.ts=$ts, k.epoch=$ep, k.agent=$ag, k.status=$st, k.status_raw=$sr, k.urgent=$ur,
-                       k.ask=$ask, k.answered_at=$aa, k.owner_confirmed=$oc, k.id=$id
-                   FOREACH (_ IN CASE WHEN $ag <> 'unknown' THEN [1] ELSE [] END |
-                       MERGE (a:Agent {name:$ag}) MERGE (k)-[:ASKED_BY]->(a))
-                   WITH k
-                   WITH k WHERE $st IN ['open','waiting-essays','pending']
-                   MATCH (j:Agent {name:'Jim'}) MERGE (k)-[:WAITING_ON]->(j)""",
-                uid=uid, ts=a.get("ts"), ep=ts.timestamp() if ts else None, ag=(clean_agents([a.get("agent")]) or ["unknown"])[0], st=st,
-                sr=str(a.get("status")), ur=bool(a.get("urgent")), ask=str(a.get("ask"))[:500], aa=a.get("answered_at"),
-                oc=a.get("owner_confirmed"), id=a.get("id"))
-        # the graph mirrors the current snapshot: drop asks that left the queue
-        run("MATCH (k:Ask) WHERE NOT k.uid IN $seen DETACH DELETE k", seen=seen)
+            ag = (clean_agents([who]) or ["unknown"])[0]
+            if ag != "unknown":
+                cur.execute("INSERT OR IGNORE INTO agents (name) VALUES (?)", (ag,))
+            waiting = 1 if st in ("open", "waiting-essays", "pending") else 0
+            cur.execute(
+                """INSERT INTO asks (uid, ts, epoch, agent, status, status_raw, urgent, ask, answered_at, owner_confirmed, id, waiting_on_jim)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(uid) DO UPDATE SET
+                       ts=excluded.ts, epoch=excluded.epoch, agent=excluded.agent, status=excluded.status,
+                       status_raw=excluded.status_raw, urgent=excluded.urgent, ask=excluded.ask,
+                       answered_at=excluded.answered_at, owner_confirmed=excluded.owner_confirmed,
+                       id=excluded.id, waiting_on_jim=excluded.waiting_on_jim""",
+                (
+                    uid, a.get("ts"), ts.timestamp() if ts else None, ag, st,
+                    str(a.get("status")), 1 if urgent else 0, str(text)[:500],
+                    a.get("answered_at"), a.get("owner_confirmed"), a.get("id"), waiting,
+                ),
+            )
 
-    # Flows named in the catalog (Adobe Stock, NatureNet, NIL...) are subscribers, not agents
-    run("MATCH (a:Agent) WHERE a.system IS NULL AND NOT (a)-[:PUBLISHED]->() AND NOT a.name IN $roster SET a.kind='flow'", roster=ROSTER)
-    run("MATCH (a:Agent) WHERE a.kind IS NULL SET a.kind = CASE WHEN a.system THEN 'system' ELSE 'agent' END")
+    # 7. Agent kinds (flows vs system vs agent)
+    placeholders = ",".join("?" for _ in ROSTER)
+    cur.execute(
+        f"""UPDATE agents
+            SET kind = 'flow'
+            WHERE system IS NULL
+              AND name NOT IN (SELECT DISTINCT actor FROM events)
+              AND name NOT IN ({placeholders})""",
+        ROSTER,
+    )
+    cur.execute(
+        """UPDATE agents
+           SET kind = CASE WHEN system = 1 THEN 'system' ELSE 'agent' END
+           WHERE kind IS NULL"""
+    )
+    conn.commit()
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--asks", default=str(ASKS))
-    ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--rebuild", action="store_true", help="wipe the graph first (it is fully derived from the bus)")
-    args = ap.parse_args()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE_DIR / "load.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    catalog = json.loads((ROOT / "catalog/topics.json").read_text())
-    aliases = (catalog.get("coverage") or {}).get("actor_aliases", {})
-    rows = read_events(aliases, catalog=catalog)
-    learn_role_sids(rows)
-    asks = []
-    p = Path(args.asks).expanduser()
+def load_asks(asks_path: Path | str | None = None) -> list[dict]:
+    p = Path(asks_path if asks_path is not None else ASKS).expanduser()
+    asks: list[dict] = []
     if p.exists():
         for line in p.read_text().splitlines():
             if line.strip():
@@ -383,30 +745,72 @@ def main():
                     asks.append(json.loads(line))
                 except Exception:
                     pass
-    c = creds()
-    drv = GraphDatabase.driver(c.get("NEO4J_URI", "bolt://127.0.0.1:7687"), auth=(c.get("NEO4J_USER", "neo4j"), c["NEO4J_PASSWORD"]))
-    for attempt in range(24):  # Neo4j can take ~30s after boot
-        try:
-            drv.verify_connectivity()
-            break
-        except Exception:
-            if attempt == 23:
-                raise
-            time.sleep(5)
-    with drv.session() as s:
-        if args.rebuild:
-            s.run("MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 5000 ROWS").consume()
-        for q in SCHEMA:
-            s.run(q).consume()
-        with s.begin_transaction() as tx:
-            load(lambda _cypher, **kw: tx.run(_cypher, **kw).consume(), rows, catalog, asks)
-            tx.commit()
-        labels = {r["l"]: r["n"] for r in s.run("MATCH (n) UNWIND labels(n) AS l RETURN l, count(*) AS n ORDER BY l")}
-        rels = {r["t"]: r["n"] for r in s.run("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS n ORDER BY t")}
-    drv.close()
-    summary = {"loaded_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "events_read": len(rows),
-               "asks_read": len(asks), "nodes": labels, "relationships": rels}
-    (STATE_DIR / "last_load.json").write_text(json.dumps(summary, indent=2))
+    return asks
+
+
+def build_db(
+    root: Path | str | None = None,
+    asks_path: Path | str | None = None,
+    now_epoch: float | None = None,
+) -> tuple[sqlite3.Connection, dict, list[dict], list[dict]]:
+    """Build a fresh in-memory SQLite database from the bus and asks snapshot.
+
+    Returns (conn, catalog, event_rows, asks).
+    """
+    base = Path(root) if root is not None else ROOT
+    catalog_path = base / "catalog" / "topics.json"
+    catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() else {"topics": {}}
+    aliases = (catalog.get("coverage") or {}).get("actor_aliases", {})
+    rows = read_events(aliases, catalog=catalog, root=base)
+    role_sid = learn_role_sids(rows, role_sid={})
+    asks = load_asks(asks_path)
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _register_functions(conn, time.time() if now_epoch is None else float(now_epoch))
+    load_into_sqlite(conn, rows, catalog, asks, role_sid=role_sid)
+    return conn, catalog, rows, asks
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build the agent graph in-memory in SQLite and print counts")
+    ap.add_argument("--bus-root", default=str(ROOT))
+    ap.add_argument("--asks", default=str(ASKS))
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    t0 = time.perf_counter()
+    conn, _catalog, rows, asks = build_db(root=args.bus_root, asks_path=args.asks)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    counts = {
+        r["label"]: r["n"]
+        for r in conn.execute(
+            """SELECT label, n FROM (
+                 SELECT label, count(*) AS n FROM subjects GROUP BY label
+                 UNION ALL SELECT 'Agent', count(*) FROM agents
+                 UNION ALL SELECT 'Application', count(*) FROM applications
+                 UNION ALL SELECT 'Ask', count(*) FROM asks
+                 UNION ALL SELECT 'CVVersion', count(*) FROM cv_versions
+                 UNION ALL SELECT 'Company', count(*) FROM companies
+                 UNION ALL SELECT 'CriticReview', count(*) FROM critic_reviews
+                 UNION ALL SELECT 'Day', count(*) FROM days
+                 UNION ALL SELECT 'Entity', count(*) FROM entities
+                 UNION ALL SELECT 'Event', count(*) FROM events
+                 UNION ALL SELECT 'ParkReason', count(*) FROM park_reasons
+                 UNION ALL SELECT 'RejectReason', count(*) FROM reject_reasons
+                 UNION ALL SELECT 'Topic', count(*) FROM topics
+                 UNION ALL SELECT 'Vendor', count(*) FROM vendors
+               ) WHERE n > 0 ORDER BY label"""
+        )
+    }
+    conn.close()
+    summary = {
+        "backend": "sqlite-memory",
+        "built_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "elapsed_ms": elapsed_ms,
+        "events_read": len(rows),
+        "asks_read": len(asks),
+        "nodes": counts,
+    }
     if not args.quiet:
         print(json.dumps(summary, indent=2))
 
