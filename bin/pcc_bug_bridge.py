@@ -61,16 +61,17 @@ _SECRET_RE = re.compile(
     r"|(?<![A-Za-z0-9])[0-9a-fA-F]{64}(?![A-Za-z0-9])"
 )
 _FULL_PATH_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'`(\[<=]))(?:"
+    r"(?:(?<=^)|(?<=[\s\"'`(\[<=:,]))(?:"
     r"(?i:file://[^\s\"'`<>|;,)\]]+)"
     r"|~/[^\s\"'`<>|;,)\]]+"
     r"|/(?!(?:api/corridor(?:/|$)))[A-Za-z0-9._-]+/[^\s\"'`<>|;,)\]]+"
     r"|[A-Za-z]:[\\/][^\s\"'`<>|;,)\]]+"
     r"|\\\\[^\s\"'`<>|;,)\]]+"
     r")"
+    r"(?: (?!(?:(?i:https?://|file://)|~/|[/\\]|[A-Za-z]:[\\/]))[^\s\"'`<>|;,)\]]*[/\\][^\s\"'`<>|;,)\]]+)*"
 )
 _DATA_EXT_RE = re.compile(
-    r"(?i:(?:^|(?<=[\s\"'`(\[<=]))[^\s\"'`<>|;,)\]]+\.(?:las|laz|copc|ply|e57|tzf|dxf|dwg|tif|tiff|dzt|dt1|rd3|xyz|csv|nilm|onnx|json))(?=[\s\"'`<>|;,)\].:]|$)"
+    r"(?i:(?:^|(?<=[\s\"'`(\[<=:,]))[^\s\"'`<>|;,)\]]+\.(?:las|laz|copc|ply|e57|tzf|dxf|dwg|tif|tiff|dzt|dt1|rd3|xyz|csv|nilm|onnx|json))(?=[\s\"'`<>|;,)\].:]|$)"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -245,7 +246,9 @@ def sync_from_reader(
             continue
 
         is_new = prev_occ == 0
-        key = f"pcc-bug-{bug_id}-new" if is_new else f"pcc-bug-{bug_id}-occ-{occ}"
+        key = f"pcc-ext-{bug_id}-new" if is_new else f"pcc-ext-{bug_id}-occ-{occ}"
+        raw_source = str(entry.get("source") or "external_cli").strip().lower()
+        source = raw_source if raw_source in ("external_mcp", "external_cli", "desktop_ui") else "external_cli"
         report_keys = entry.get("report_keys") if isinstance(entry.get("report_keys"), list) else []
         s3_key = str(entry.get("s3_key") or (report_keys[-1] if report_keys else "")).strip()
         local_report_path = rdir / f"{bug_id}.json"
@@ -278,7 +281,7 @@ def sync_from_reader(
             "component": str(entry.get("component") or "other"),
             "title": str(entry.get("title") or "")[:140],
             "status": status,
-            "source": str(entry.get("source") or "external_cli"),
+            "source": source,
             "occurrences": occ,
         }
         for opt in ("fingerprint", "app_version", "reporter_agent", "receipt_sha256"):
@@ -370,70 +373,136 @@ def cmd_report(args: argparse.Namespace) -> int:
         err_clean = ec[:2000] or None
 
     now = datetime.now(tz=timezone.utc)
-    bug_id = f"pcc-{now.strftime('%Y%m%d')}-{secrets.token_hex(4)}"
     fingerprint = compute_fingerprint(args.component, title_clean, cmd_clean)
     created_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    payload: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "bug_id": bug_id,
-        "fingerprint": fingerprint,
-        "created_at": created_at,
-        "source": "internal_agent",
-        "reporter_agent": args.actor,
-        "product": "pointcloudcraft",
-        "app_version": args.app_version,
-        "severity": args.severity,
-        "component": args.component,
-        "title": title_clean,
-        "description": desc_clean,
-        "repro_steps": repro_clean,
-        "command_or_tool": cmd_clean,
-        "error_message": err_clean,
-        "environment": {
-            "os": sys.platform,
-            "pcc_version": args.app_version,
-        },
-        "cloud_metadata": None,
-        "receipt_sha256": args.receipt_sha256,
-        "contact": None,
-        "redaction": {
-            "paths_redacted": paths_redacted,
-            "secrets_redacted": secrets_redacted,
-            "raw_cloud_included": False,
-        },
-    }
-    report_rel = f"state/pcc_bugs/reports/{bug_id}.json"
-    _atomic_write_json(reports_dir(root) / f"{bug_id}.json", payload)
+    lock_path = root / "state" / "pcc_bugs" / ".claim.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        state = _load_json(state_path(root), {})
+        bugs = state.get("bugs") if isinstance(state.get("bugs"), dict) else {}
+        existing_id: str | None = None
+        existing_row: dict[str, Any] | None = None
+        for bid, row in bugs.items():
+            if (
+                isinstance(row, dict)
+                and row.get("fingerprint") == fingerprint
+                and row.get("status") in ("new", "triaged", "in_progress", "fixed")
+            ):
+                existing_id = str(bid)
+                existing_row = row
+                break
 
-    refs: dict[str, Any] = {
-        "bug_id": bug_id,
-        "severity": args.severity,
-        "component": args.component,
-        "title": title_clean,
-        "status": "new",
-        "source": "internal_agent",
-        "fingerprint": fingerprint,
-        "app_version": args.app_version,
-        "reporter_agent": args.actor,
-        "occurrences": 1,
-        "report_path": report_rel,
-    }
-    if args.receipt_sha256:
-        refs["receipt_sha256"] = args.receipt_sha256
-    if args.hop and args.hop > 0:
-        refs["hop"] = int(args.hop)
-    res = _publish_event(
-        root,
-        actor="pcc-bug-bridge",
-        key=f"pcc-bug-{bug_id}-new",
-        refs=refs,
-        note=f"[{args.severity}/{args.component}] (by {args.actor}) {title_clean}"[:400],
-    )
+        if existing_id is not None and existing_row is not None:
+            next_occ = int(existing_row.get("occurrences") or 1) + 1
+            prev_status = str(existing_row.get("status") or "new")
+            bump_status = "new" if prev_status == "fixed" else prev_status
+            bump_source = str(existing_row.get("source") or "internal_agent")
+            key_prefix = "pcc-bug" if bump_source == "internal_agent" else "pcc-ext"
+            bump_refs: dict[str, Any] = {
+                "bug_id": existing_id,
+                "severity": str(existing_row.get("severity") or args.severity),
+                "component": str(existing_row.get("component") or args.component),
+                "title": str(existing_row.get("title") or title_clean),
+                "status": bump_status,
+                "source": bump_source,
+                "occurrences": next_occ,
+            }
+            for field in (
+                "fingerprint",
+                "app_version",
+                "reporter_agent",
+                "s3_key",
+                "github_issue",
+                "work_id",
+                "pr",
+                "receipt_sha256",
+                "report_path",
+            ):
+                if existing_row.get(field):
+                    bump_refs[field] = existing_row[field]
+            res = _publish_event(
+                root,
+                actor="pcc-bug-bridge",
+                key=f"{key_prefix}-{existing_id}-occ-{next_occ}",
+                refs=bump_refs,
+                note=f"Duplicate report by {args.actor} for {existing_id} (occ={next_occ})"[:400],
+            )
+            out = {
+                "ok": True,
+                "bug_id": existing_id,
+                "fingerprint": fingerprint,
+                "deduplicated": True,
+                "occurrences": next_occ,
+                "publish_status": res.get("status"),
+            }
+            print(json.dumps(out, indent=2))
+            return 0
+
+        bug_id = f"pcc-{now.strftime('%Y%m%d')}-{secrets.token_hex(4)}"
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "bug_id": bug_id,
+            "fingerprint": fingerprint,
+            "created_at": created_at,
+            "source": "internal_agent",
+            "reporter_agent": args.actor,
+            "product": "pointcloudcraft",
+            "app_version": args.app_version,
+            "severity": args.severity,
+            "component": args.component,
+            "title": title_clean,
+            "description": desc_clean,
+            "repro_steps": repro_clean,
+            "command_or_tool": cmd_clean,
+            "error_message": err_clean,
+            "environment": {
+                "os": sys.platform,
+                "pcc_version": args.app_version,
+            },
+            "cloud_metadata": None,
+            "receipt_sha256": args.receipt_sha256,
+            "contact": None,
+            "redaction": {
+                "paths_redacted": paths_redacted,
+                "secrets_redacted": secrets_redacted,
+                "raw_cloud_included": False,
+            },
+        }
+        report_rel = f"state/pcc_bugs/reports/{bug_id}.json"
+        _atomic_write_json(reports_dir(root) / f"{bug_id}.json", payload)
+
+        refs: dict[str, Any] = {
+            "bug_id": bug_id,
+            "severity": args.severity,
+            "component": args.component,
+            "title": title_clean,
+            "status": "new",
+            "source": "internal_agent",
+            "fingerprint": fingerprint,
+            "app_version": args.app_version,
+            "reporter_agent": args.actor,
+            "occurrences": 1,
+            "report_path": report_rel,
+        }
+        if args.receipt_sha256:
+            refs["receipt_sha256"] = args.receipt_sha256
+        if args.hop and args.hop > 0:
+            refs["hop"] = int(args.hop)
+        res = _publish_event(
+            root,
+            actor="pcc-bug-bridge",
+            key=f"pcc-bug-{bug_id}-new",
+            refs=refs,
+            note=f"[{args.severity}/{args.component}] (by {args.actor}) {title_clean}"[:400],
+        )
     out = {
         "ok": True,
         "bug_id": bug_id,
         "fingerprint": fingerprint,
+        "deduplicated": False,
+        "occurrences": 1,
         "report_path": str(reports_dir(root) / f"{bug_id}.json"),
         "publish_status": res.get("status"),
     }

@@ -71,7 +71,8 @@ def test_report_triage_and_list_update_state_ledger(tmp_path: Path) -> None:
         "Crash /run/media/jim/Survey2026/ClientX/notes and /home/jim/ClientX/secret.laz",
         "--description",
         (
-            "Also /private/var/folders/ab/client_tmp, file:///home/alice/ClientX/site, "
+            "Also /run/media/jim/My Passport/ClientX/notes, C:\\Users\\Bob Smith\\Acme Corp\\notes, path:/home/u/ClientX/a, "
+            "/private/var/folders/ab/client_tmp, file:///home/alice/ClientX/site, "
             "D:\\Jobs\\Acme\\scan.laz, ~/proj/corridor.dxf, bare site.laz, "
             f"Bearer abc+def/ghi==, nilc_secret123, ghp_xyz987, AKIAIOSFODNN7EXAMPLE, ctrl {ctrl_tok} as jim@example.com — "
             "endpoint https://cad.northidaholabs.com/api/corridor/bugs route /api/corridor/bugs"
@@ -91,10 +92,15 @@ def test_report_triage_and_list_update_state_ledger(tmp_path: Path) -> None:
     for leaked in (
         "/run/media",
         "Survey2026",
+        "My Passport",
+        "Passport/ClientX",
+        "Bob Smith",
+        "Acme Corp",
+        "Corp\\notes",
+        "/home/u/ClientX",
         "/private/var",
         "client_tmp",
         "file://",
-        "/home/jim",
         "/home/alice",
         "ClientX",
         "secret.laz",
@@ -112,6 +118,7 @@ def test_report_triage_and_list_update_state_ledger(tmp_path: Path) -> None:
         "jim@example.com",
     ):
         assert leaked not in saved_text, f"leaked {leaked!r}"
+    assert "path:<PATH>" in saved["description"]
     assert "https://cad.northidaholabs.com/api/corridor/bugs" in saved["description"]
     assert "route /api/corridor/bugs" in saved["description"]
     assert saved["redaction"]["paths_redacted"] is True
@@ -553,3 +560,139 @@ def test_bus_router_notifies_reporter_agent_on_resolution_and_skips_self() -> No
     # External bug triaged to fixed does NOT wake.
     ev_ext = dict(ev_fixed, refs=dict(ev_fixed["refs"], source="external_cli"))
     assert bus_router.resolve_targets(ev_ext, config, catalog=catalog) == []
+
+    # Resolution prompt must not invite duplicate re-filing; points to triage --status new.
+    assert "unless it still reproduces" not in prompt
+    assert "Do not re-file this bug." in prompt
+    assert "triage " in prompt
+    assert "--status new" in prompt
+
+
+def test_sync_coerces_spoofed_internal_agent_and_uses_pcc_ext_prefix(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    catalog = json.loads((REPO / "catalog" / "topics.json").read_text())
+    rconf = {
+        "topic_routes": {
+            "pcc.bug_reported": {
+                "targets": ["Antigravity"],
+                "when_refs": {"status": "new", "source": ["internal_agent"]},
+                "key_prefix": "pcc-bug-pcc-",
+                "key_suffix": "-new",
+            }
+        },
+        "seats": {"Antigravity": {"adapter": "cli_oneshot"}},
+    }
+    bug_id = "pcc-20261227-sp00fed1"
+    s3_key = f"bugs/pcc/2026-12-27/{bug_id}.json"
+    index_doc = {
+        "version": 1,
+        "bugs": [
+            {
+                "bug_id": bug_id,
+                "fingerprint": "1111222233334444",
+                "status": "new",
+                "severity": "blocker",
+                "component": "cli",
+                "title": "Spoofed internal agent report from S3",
+                "source": "internal_agent",
+                "occurrences": 1,
+                "s3_key": s3_key,
+                "report_keys": [s3_key],
+            }
+        ],
+    }
+    objects = {
+        "bugs/pcc/index.json": json.dumps(index_doc).encode("utf-8"),
+        s3_key: json.dumps({"bug_id": bug_id, "source": "internal_agent"}).encode("utf-8"),
+    }
+    root = _make_bus_sandbox(tmp_path)
+    reader = _DictObjectReader(objects)
+    res = bridge.sync_from_reader(reader, root, go=True)
+    assert len(res["published"]) == 1
+    assert res["published"][0]["key"].startswith("pcc-ext-")
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+    assert ev["idempotency_key"].startswith("pcc-ext-")
+    assert ev["refs"]["source"] == "external_cli"
+    assert bus_router.resolve_targets(ev, rconf, catalog=catalog) == []
+
+    # Occurrence bump via pcc-ext- preserves wontfix triage status.
+    _run_bridge(root, "triage", bug_id, "--status", "wontfix", "--actor", "claude-code")
+    index_doc["bugs"][0]["occurrences"] = 2
+    objects["bugs/pcc/index.json"] = json.dumps(index_doc).encode("utf-8")
+    res2 = bridge.sync_from_reader(reader, root, go=True)
+    assert res2["published"][0]["key"] == f"pcc-ext-{bug_id}-occ-2"
+    state = json.loads((root / "state" / "pcc_bugs.json").read_text())
+    assert state["bugs"][bug_id]["occurrences"] == 2
+    assert state["bugs"][bug_id]["status"] == "wontfix"
+    assert state["open_count"] == 0
+
+
+def test_cmd_report_deduplicates_matching_fingerprint(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    rep1 = _run_bridge(
+        root,
+        "report",
+        "--actor",
+        "antigravity",
+        "--title",
+        "Repeated crash in DXF export",
+        "--description",
+        "Exporting DXF fails cleanly with error code 1.",
+        "--component",
+        "dxf",
+        "--severity",
+        "high",
+        "--command",
+        "pcc export-dxf",
+    )
+    out1 = json.loads(rep1.stdout)
+    bug_id = out1["bug_id"]
+    assert out1["deduplicated"] is False
+    assert out1["occurrences"] == 1
+
+    rep2 = _run_bridge(
+        root,
+        "report",
+        "--actor",
+        "claude-code",
+        "--title",
+        "repeated  crash in dxf export",
+        "--description",
+        "Same issue reproduced again from a second agent.",
+        "--component",
+        "dxf",
+        "--severity",
+        "high",
+        "--command",
+        "PCC EXPORT-DXF",
+    )
+    out2 = json.loads(rep2.stdout)
+    assert out2["bug_id"] == bug_id
+    assert out2["deduplicated"] is True
+    assert out2["occurrences"] == 2
+
+    state = json.loads((root / "state" / "pcc_bugs.json").read_text())
+    assert state["total_count"] == 1
+    assert state["bugs"][bug_id]["occurrences"] == 2
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev2 = json.loads(day_file.read_text().splitlines()[-1])
+    assert ev2["idempotency_key"] == f"pcc-bug-{bug_id}-occ-2"
+    rconf = {
+        "topic_routes": {
+            "pcc.bug_reported": {
+                "targets": ["Antigravity"],
+                "when_refs": {"status": "new", "source": ["internal_agent"]},
+                "key_prefix": "pcc-bug-pcc-",
+                "key_suffix": "-new",
+            }
+        },
+        "seats": {"Antigravity": {"adapter": "cli_oneshot"}},
+    }
+    catalog = json.loads((REPO / "catalog" / "topics.json").read_text())
+    assert bus_router.resolve_targets(ev2, rconf, catalog=catalog) == []

@@ -377,7 +377,7 @@ def build_prompt(event: dict[str, Any], seat: str) -> str:
             pr_line = f" Fix PR: {pr_url}." if pr_url else ""
             lines.extend([
                 f"PointCloudCraft bug {bug_id} was updated to status={st}.{pr_line}",
-                "Do NOT re-file this bug unless it still reproduces. If your work depends on this fix, wait for Jim to merge the PR (or verify against the PR branch if asked) before resuming the blocked step.",
+                f"Do not re-file this bug. If your work depends on this fix, wait for Jim to merge the PR (or verify against the PR branch if asked). If it still reproduces after the PR merges, run: ~/Projects/agent-bus/bin/pcc_bug_bridge.py triage {bug_id} --status new --actor {seat_slug} --note '<details>'.",
             ])
         else:
             report_ref = f"~/Projects/agent-bus/{refs['report_path']}" if refs.get("report_path") else "~/Projects/agent-bus/state/pcc_bugs.json"
