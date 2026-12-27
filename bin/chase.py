@@ -864,11 +864,18 @@ def _chase_owner(chase: dict, refs: dict) -> str:
     return owner
 
 
-def _expect_stalls(topic: str, chase: dict, events: list[dict], follow: dict, now: datetime, owed: dict) -> list[dict]:
+def open_expect_triggers(topic: str, chase: dict, events: list[dict]) -> dict[str, dict]:
+    """Return {ident: latest_uncleared_trigger_event} for one expect-style chase rule.
+
+    Shared by _expect_stalls (busctl stall) and bin/graphq.py (stalls) so exclusion
+    and clearing policy lives in one place.
+    """
+    if chase.get("while"):
+        return {}
     match_keys = list(chase.get("match") or [])
     expect = split_expect(chase.get("expect"), None)
     if not expect:
-        return []
+        return {}
     open_by_id: dict[str, dict] = {}
     for ev in events:
         if ev.get("topic") != topic:
@@ -889,6 +896,15 @@ def _expect_stalls(topic: str, chase: dict, events: list[dict], follow: dict, no
         prev = open_by_id.get(ident)
         if prev is None or ts_sort_key(ev.get("ts")) >= ts_sort_key(prev.get("ts")):
             open_by_id[ident] = ev
+    return open_by_id
+
+
+def _expect_stalls(topic: str, chase: dict, events: list[dict], follow: dict, now: datetime, owed: dict) -> list[dict]:
+    match_keys = list(chase.get("match") or [])
+    expect = split_expect(chase.get("expect"), None)
+    if not expect:
+        return []
+    open_by_id = open_expect_triggers(topic, chase, events)
     rows = []
     for ident, ev in open_by_id.items():
         refs = ev.get("refs") or {}
