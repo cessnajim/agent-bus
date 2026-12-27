@@ -120,7 +120,9 @@ class BusRouterTests(unittest.TestCase):
             },
         )
         res = bus_router.route_pending(self.root, self.config, dry_run=False)
-        self.assertEqual(res, [])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].status, "skipped_self")
+        self.assertEqual(res[0].seat, "Grok Bot")
 
     def test_hop_cap_and_rate_limit(self) -> None:
         for i in range(3):

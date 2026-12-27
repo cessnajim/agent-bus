@@ -1,8 +1,8 @@
 [Unit]
-Description=Retry failed agent-bus router deliveries
+Description=Run full agent-bus router pass (due retries and new events)
 
 [Service]
 Type=oneshot
 Environment=AGENT_BUS_ROOT=%h/Projects/agent-bus
 EnvironmentFile=-%h/.config/agent-bus/router.env
-ExecStart=/usr/bin/python3 %h/Projects/agent-bus/bin/bus_router.py --config %h/.config/agent-bus/router.json --go --retry-failed
+ExecStart=/usr/bin/python3 %h/Projects/agent-bus/bin/bus_router.py --config %h/.config/agent-bus/router.json --go

@@ -120,6 +120,19 @@ def main() -> int:
     if meta is None:
         raise SystemExit(f"unknown topic {args.topic!r}. known: {', '.join(sorted(topics))}")
     refs = parse_kv(args.ref)
+    parent_hop_raw = os.environ.get("AGENT_BUS_PARENT_HOP", "").strip()
+    if parent_hop_raw:
+        try:
+            parent_hop = int(parent_hop_raw)
+        except ValueError:
+            parent_hop = -1
+        if parent_hop >= 0:
+            min_hop = parent_hop + 1
+            try:
+                explicit_hop = int(refs["hop"]) if "hop" in refs else -1
+            except (TypeError, ValueError):
+                explicit_hop = -1
+            refs["hop"] = max(explicit_hop, min_hop)
     must_act = chase.resolve_must_act(meta, refs, args.actor)
     pull_list = chase.pull_only(meta, must_act)
     missing = [r for r in meta.get("required_refs", []) if r not in refs]

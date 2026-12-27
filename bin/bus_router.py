@@ -30,7 +30,10 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chase  # noqa: E402
 
 DAY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 DEFAULT_CONFIG = Path.home() / ".config" / "agent-bus" / "router.json"
@@ -94,25 +97,37 @@ def read_new_events(events_dir: Path, cursor: dict[str, Any]) -> tuple[list[dict
         if cur_file and path.name < cur_file:
             continue
         start_line = cur_line if path.name == cur_file else 0
-        idx = 0
+        last_complete_line = start_line if path.name == cur_file else 0
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, raw in enumerate(fh, start=1):
+            for idx, raw_line in enumerate(fh, start=1):
                 if idx <= start_line:
                     continue
-                raw = raw.strip()
+                has_newline = raw_line.endswith("\n")
+                raw = raw_line.strip()
                 if not raw:
+                    if has_newline:
+                        last_complete_line = idx
                     continue
                 try:
                     ev = json.loads(raw)
                 except json.JSONDecodeError:
+                    if not has_newline:
+                        # Incomplete trailing line still being written; stop before it.
+                        break
+                    print(
+                        f"bus_router: skipping malformed JSONL line {path.name}:{idx}",
+                        file=sys.stderr,
+                    )
+                    last_complete_line = idx
                     continue
+                last_complete_line = idx
                 if isinstance(ev, dict):
                     ev["_source_file"] = path.name
                     ev["_source_line"] = idx
                     events.append(ev)
-        if path.name > new_file or (path.name == new_file and idx >= new_line):
+        if path.name > new_file or (path.name == new_file and last_complete_line >= new_line):
             new_file = path.name
-            new_line = idx
+            new_line = last_complete_line
 
     return events, {"file": new_file, "line": new_line}
 
@@ -140,13 +155,40 @@ def _identities(seat: str, cfg: dict[str, Any]) -> set[str]:
     return ids
 
 
-def resolve_targets(event: dict[str, Any], config: dict[str, Any]) -> list[str]:
-    """Determine which configured seats should be woken for this event."""
+def _load_catalog_for_router(root: Path | None = None) -> dict[str, Any]:
+    candidates = []
+    if root is not None:
+        candidates.append(root / "catalog" / "topics.json")
+    candidates.append(Path(__file__).resolve().parent.parent / "catalog" / "topics.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
+def resolve_targets_detailed(
+    event: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    catalog: dict[str, Any] | None = None,
+) -> tuple[list[str], list["DeliveryResult"]]:
+    """Determine which configured seats should be woken and any diagnostic skips."""
     topic = str(event.get("topic", "")).strip()
-    actor = _norm_seat(str(event.get("actor", "")))
+    key = str(event.get("idempotency_key") or f"{event.get('_source_file')}:{event.get('_source_line')}")
+    actor_raw = str(event.get("actor", "")).strip()
+    cat = catalog if catalog is not None else _load_catalog_for_router()
+    actor_norms = {_norm_seat(actor_raw)} if actor_raw else set()
+    if actor_raw and cat:
+        actor_canon = chase.canonical_name(actor_raw, cat)
+        if actor_canon:
+            actor_norms.add(_norm_seat(actor_canon))
+
     refs = event.get("refs") or {}
     seats_cfg = config.get("seats") or {}
-    seat_by_norm = {}
+    seat_by_norm: dict[str, str] = {}
     for k, cfg in seats_cfg.items():
         for alias in cfg.get("aliases") or []:
             seat_by_norm.setdefault(_norm_seat(str(alias)), k)
@@ -154,24 +196,57 @@ def resolve_targets(event: dict[str, Any], config: dict[str, Any]) -> list[str]:
             seat_by_norm.setdefault(_norm_seat(str(cfg["agent_id"])), k)
     seat_by_norm.update({_norm_seat(k): k for k in seats_cfg})
 
-    raw_targets: list[str] = []
+    known_catalog_agents: set[str] = set()
+    if cat:
+        for n in set(cat.get("agents") or {}) | set((cat.get("coverage") or {}).get("agents") or {}):
+            known_catalog_agents.add(_norm_seat(str(n)))
+        for meta in ((cat.get("external_actors") or {}).get("actors") or {}).values():
+            if isinstance(meta, dict) and meta.get("seat"):
+                known_catalog_agents.add(_norm_seat(str(meta["seat"])))
+
+    raw_targets: list[tuple[str, bool]] = []  # (target_name, from_owner)
     if topic == "work.owed":
         owner = str(refs.get("owner", "")).strip()
         if owner:
-            raw_targets.append(owner)
+            raw_targets.append((owner, True))
 
     topic_routes = config.get("topic_routes") or {}
     for pattern, targets in topic_routes.items():
         if pattern == topic or (pattern.endswith(".*") and topic.startswith(pattern[:-1])):
             if isinstance(targets, list):
-                raw_targets.extend(str(t) for t in targets)
+                raw_targets.extend((str(t), False) for t in targets)
 
     resolved: list[str] = []
-    for t in raw_targets:
-        if _norm_seat(t) in EXCLUDED_SEATS:
+    diagnostics: list[DeliveryResult] = []
+    seen_self: set[str] = set()
+    for t, from_owner in raw_targets:
+        tn = _norm_seat(t)
+        if tn in EXCLUDED_SEATS:
             continue
-        canon = seat_by_norm.get(_norm_seat(t))
-        if not canon or _norm_seat(canon) in EXCLUDED_SEATS:
+        canon = seat_by_norm.get(tn)
+        cat_canon = chase.canonical_name(t, cat) if cat else ""
+        if not canon and cat_canon:
+            canon = seat_by_norm.get(_norm_seat(cat_canon))
+        if not canon:
+            if from_owner:
+                if cat_canon and _norm_seat(cat_canon) in known_catalog_agents:
+                    diagnostics.append(DeliveryResult(
+                        seat=cat_canon,
+                        event_key=key,
+                        adapter="",
+                        status="no_push_seat",
+                        detail=f"known catalog agent {cat_canon!r} has no configured push seat",
+                    ))
+                else:
+                    diagnostics.append(DeliveryResult(
+                        seat=t,
+                        event_key=key,
+                        adapter="",
+                        status="unroutable_owner",
+                        detail=f"owner {t!r} matches no catalog agent or configured seat",
+                    ))
+            continue
+        if _norm_seat(canon) in EXCLUDED_SEATS:
             continue
         cfg = seats_cfg[canon]
         if _norm_seat(str(cfg.get("agent_id") or "")) in EXCLUDED_SEATS:
@@ -179,13 +254,34 @@ def resolve_targets(event: dict[str, Any], config: dict[str, Any]) -> list[str]:
         if cfg.get("topics") and topic not in cfg["topics"]:
             continue
         # Never wake the seat that published the event (prevent self-loops).
-        if actor in _identities(canon, cfg):
+        if actor_norms & _identities(canon, cfg):
+            if canon not in seen_self:
+                seen_self.add(canon)
+                first_ad = adapter_chain(cfg)[0][0] if cfg else ""
+                diagnostics.append(DeliveryResult(
+                    seat=canon,
+                    event_key=key,
+                    adapter=first_ad,
+                    status="skipped_self",
+                    detail=f"actor {actor_raw!r} matches target seat {canon!r}",
+                ))
             continue
         if topic == ALERT_TOPIC and cfg.get("relay_via"):
             continue
         if canon not in resolved:
             resolved.append(canon)
-    return resolved
+    return resolved, diagnostics
+
+
+def resolve_targets(
+    event: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    catalog: dict[str, Any] | None = None,
+) -> list[str]:
+    """Determine which configured seats should be woken for this event."""
+    targets, _ = resolve_targets_detailed(event, config, catalog=catalog)
+    return targets
 
 
 def build_prompt(event: dict[str, Any], seat: str) -> str:
@@ -204,7 +300,14 @@ def build_prompt(event: dict[str, Any], seat: str) -> str:
         lines.append("Refs: " + json.dumps(refs, sort_keys=True))
     if note:
         lines.append(f"Note: {note}")
-    lines.append("Respond by completing the requested action and publishing the resulting event (e.g. work.done) to ~/Projects/agent-bus.")
+    try:
+        hop = int(refs.get("hop", 0))
+    except (TypeError, ValueError):
+        hop = 0
+    lines.append(
+        f"Respond by completing the requested action and publishing the resulting event (e.g. work.done) to ~/Projects/agent-bus "
+        f"(pass --ref hop={hop + 1} on any follow-up event)."
+    )
     return "\n".join(lines)
 
 
@@ -252,7 +355,18 @@ def sign_github_style(secret: str, raw_body: bytes) -> str:
     return f"sha256={sig}"
 
 
-def _default_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int = 120) -> tuple[int, str]:
+def _default_run_cmd(
+    cmd: list[str],
+    cwd: str | None,
+    stdin_text: str | None,
+    timeout: int = 120,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             cmd,
@@ -261,9 +375,12 @@ def _default_run_cmd(cmd: list[str], cwd: str | None, stdin_text: str | None, ti
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
         out = (proc.stdout or proc.stderr or "").strip()[:400]
         return proc.returncode, out
+    except subprocess.TimeoutExpired:
+        return 124, f"command timed out after {timeout}s"
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)
 
@@ -371,10 +488,27 @@ def _deliver_one(
         if cwd:
             cwd = str(Path(str(cwd)).expanduser())
         stdin_text = json.dumps({k: v for k, v in event.items() if not k.startswith("_")}) if seat_cfg.get("stdin_json") else None
-        rc, out = run_cmd(cmd, cwd, stdin_text, int(seat_cfg.get("timeout", 120)))
+        try:
+            parent_hop = int(refs.get("hop", 0))
+        except (TypeError, ValueError):
+            parent_hop = 0
+        if run_cmd is _default_run_cmd:
+            rc, out = _default_run_cmd(
+                cmd, cwd, stdin_text, int(seat_cfg.get("timeout", 120)),
+                extra_env={"AGENT_BUS_PARENT_HOP": str(parent_hop)},
+            )
+        else:
+            rc, out = run_cmd(cmd, cwd, stdin_text, int(seat_cfg.get("timeout", 120)))
         if rc == 0:
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="delivered", detail=out or "exit 0")
-        return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail=f"exit {rc}: {out}")
+        return DeliveryResult(
+            seat=seat,
+            event_key=key,
+            adapter=adapter,
+            status="error",
+            detail=f"exit {rc}: {out}",
+            uncertain=(rc == 124),
+        )
 
     if adapter in ("herdr_pane", "herdr"):
         return _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd)
@@ -683,15 +817,35 @@ def _epoch(value: Any) -> float:
     return datetime.fromisoformat(str(value)).timestamp()
 
 
-def _load_failed(path: Path) -> dict[str, Any]:
+def _load_failed(
+    path: Path,
+    now_ts: float | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], Path | None]:
+    default = {"entries": {}, "alerted": [], "evicted": 0}
     if not path.exists():
-        return {"entries": {}, "alerted": [], "evicted": 0}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        raise ValueError(f"invalid router failure state: {path}")
-    data.setdefault("alerted", [])
-    data.setdefault("evicted", 0)
-    return data
+        return default, None
+    raw_bytes = path.read_bytes()
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+            raise ValueError(f"invalid router failure state: {path}")
+        data.setdefault("alerted", [])
+        data.setdefault("evicted", 0)
+        return data, None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        if dry_run:
+            print(f"bus_router: dry-run detected corrupt failure state at {path} (not quarantined): {exc}", file=sys.stderr)
+            return default, None
+        ts = int(time.time() if now_ts is None else now_ts)
+        quarantine = path.with_name(f"{path.name}.corrupt-{ts}")
+        try:
+            path.rename(quarantine)
+        except OSError:
+            quarantine = path
+        print(f"bus_router: quarantined corrupt failure state to {quarantine}: {exc}", file=sys.stderr)
+        return default, quarantine
 
 
 def _uses_larry_webhook(seat: str, seat_cfg: dict[str, Any] | None, config: dict[str, Any]) -> bool:
@@ -768,9 +922,29 @@ def route_pending(
         delivered = _load_json(delivered_path, {"keys": {}, "recent_wakes": {}})
         delivered_keys: dict[str, str] = delivered.setdefault("keys", {})
         recent_wakes: dict[str, list[float]] = delivered.setdefault("recent_wakes", {})
-        failed = _load_failed(failed_path)
+        failed, quarantined_failed = _load_failed(failed_path, now_ts=now, dry_run=dry_run)
         entries: dict[str, dict[str, Any]] = failed["entries"]
         failed_changed = False
+        catalog = _load_catalog_for_router(root)
+        if quarantined_failed is not None and not dry_run:
+            alert = {
+                "key": f"router-corrupt-failed-{quarantined_failed.name}-{int(now)}",
+                "refs": {
+                    "event_key": quarantined_failed.name,
+                    "seat": "bus-router",
+                    "attempts": 1,
+                    "status": "corrupt_state_quarantined",
+                    "hop": 1,
+                },
+                "note": (
+                    f"Quarantined corrupt state/router/failed.json to {quarantined_failed.name} and continued routing; "
+                    f"any pending retry or rate-deferred deliveries in that file were dropped and need manual review."
+                ),
+            }
+            try:
+                (publish_alert or _default_publish_alert)(root, alert)
+            except Exception as exc:
+                print(f"bus_router: could not publish corrupt-state alert: {_redact(exc, config)}", file=sys.stderr)
 
         events, next_cursor = read_new_events(root / "events", cursor)
         seats_cfg = config.get("seats") or {}
@@ -870,7 +1044,11 @@ def route_pending(
                 "status": "dead_letter" if dead else "retrying",
                 "first_failed_at": previous.get("first_failed_at") if previous else _iso(now),
                 "updated_at": _iso(now),
-                "alert_status": previous.get("alert_status", "suppressed") if previous else ("suppressed" if suppressed else "pending"),
+                "alert_status": (
+                    previous.get("alert_status")
+                    if previous and previous.get("alert_status") not in (None, "rate_deferred")
+                    else ("suppressed" if suppressed else "pending")
+                ),
             }
             save_failed()
             entry = entries[fid]
@@ -908,17 +1086,25 @@ def route_pending(
                     entry.update(status="resolved", next_retry_at=None, updated_at=_iso(now),
                                  resolution="already delivered" if fid in delivered_keys else "work.done")
                     entry.pop("delivery_event", None)
-                    if entry.get("alert_status") == "pending":
+                    if entry.get("alert_status") in ("pending", "rate_deferred"):
                         entry["alert_status"] = "suppressed"
                     save_failed()
                 continue
             if _epoch(entry.get("next_retry_at")) > now:
                 continue
-            if not seat_cfg or seat not in resolve_targets(ev, config):
+            if not seat_cfg or seat not in resolve_targets(ev, config, catalog=catalog):
                 if not dry_run:
+                    suppressed = (
+                        _uses_larry_webhook(seat, seat_cfg, config)
+                        or str(ev.get("topic", "")).startswith("alert.")
+                        or ev.get("actor") == "bus-router"
+                    )
+                    if entry.get("alert_status") in (None, "rate_deferred"):
+                        entry["alert_status"] = "suppressed" if suppressed else "pending"
                     entry.update(status="dead_letter", next_retry_at=None, updated_at=_iso(now),
                                  last_error="seat or route no longer eligible in router config")
                     save_failed()
+                    emit_alert(fid)
                 continue
             wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
             if len(wakes) >= max_wakes:
@@ -933,6 +1119,8 @@ def route_pending(
                 continue
             if res.status == "delivered":
                 mark_delivered(fid, seat, wakes)
+                if entry.get("alert_status") == "rate_deferred":
+                    entry["alert_status"] = "suppressed"
                 entry.update(attempts=int(entry["attempts"]) + 1, status="resolved", next_retry_at=None,
                              updated_at=_iso(now), adapter_trace=res.adapter_trace, resolution="delivered")
                 entry.pop("delivery_event", None)
@@ -953,7 +1141,9 @@ def route_pending(
             except (TypeError, ValueError):
                 hop = 0
 
-            for seat in resolve_targets(ev, config):
+            targets, diag_results = resolve_targets_detailed(ev, config, catalog=catalog)
+            results.extend(diag_results)
+            for seat in targets:
                 dedupe_id = f"{key}::{seat}"
                 first_adapter = adapter_chain(seats_cfg[seat])[0][0]
                 if dedupe_id in delivered_keys or dedupe_id in entries:
@@ -965,7 +1155,41 @@ def route_pending(
 
                 wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
                 if len(wakes) >= max_wakes:
-                    results.append(DeliveryResult(seat=seat, event_key=key, adapter=first_adapter, status="skipped_rate", detail=f"{len(wakes)}/{max_wakes} in {rate_window}s"))
+                    next_at = _iso(min(wakes) + rate_window)
+                    if not dry_run:
+                        clean = {k: v for k, v in ev.items() if not k.startswith("_")}
+                        ev_refs = clean.get("refs") or {}
+                        entries[dedupe_id] = {
+                            "event_key": key,
+                            "seat": seat,
+                            "attempts": 0,
+                            "max_attempts": max_attempts,
+                            "next_retry_at": next_at,
+                            "last_error": f"rate limited ({len(wakes)}/{max_wakes} in {rate_window}s)",
+                            "adapter_trace": [],
+                            "event": {
+                                "topic": clean.get("topic"),
+                                "actor": clean.get("actor"),
+                                "idempotency_key": key,
+                                "ts": clean.get("ts"),
+                                "work_id": ev_refs.get("work_id"),
+                                "owner": ev_refs.get("owner"),
+                                "note": _redact(clean.get("note", ""), config)[:400],
+                            },
+                            "delivery_event": clean,
+                            "status": "retrying",
+                            "first_failed_at": _iso(now),
+                            "updated_at": _iso(now),
+                            "alert_status": "rate_deferred",
+                        }
+                        save_failed()
+                    results.append(DeliveryResult(
+                        seat=seat,
+                        event_key=key,
+                        adapter=first_adapter,
+                        status="skipped_rate",
+                        detail=f"{len(wakes)}/{max_wakes} in {rate_window}s (queued for {next_at})",
+                    ))
                     continue
 
                 res = deliver_to_seat(ev, seat, seats_cfg[seat], config=config, dry_run=dry_run,
@@ -989,6 +1213,84 @@ def route_pending(
     return results
 
 
+KNOWN_ADAPTERS = {"webhook", "agy_http", "cli_oneshot", "command", "herdr_pane", "herdr"}
+
+
+def _load_env_file(path: Path) -> dict[str, str]:
+    loaded: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            loaded[k] = v
+    return loaded
+
+
+def lint_config_detailed(
+    config: dict[str, Any],
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return (fatal_errors, warnings) for router.json seats."""
+    env = os.environ if environ is None else environ
+    errors: list[str] = []
+    warnings: list[str] = []
+    seats_cfg = config.get("seats") or {}
+    for seat, raw_cfg in seats_cfg.items():
+        if not isinstance(raw_cfg, dict):
+            errors.append(f"seat {seat!r}: config is not a dict")
+            continue
+        eff = _effective_config(raw_cfg, config)
+        chain = adapter_chain(eff)
+        if not chain or all(not name for name, _ in chain):
+            errors.append(f"seat {seat!r}: no adapters configured")
+            continue
+        for ad_name, ad_cfg in chain:
+            if ad_name not in KNOWN_ADAPTERS:
+                errors.append(f"seat {seat!r}: unknown or empty adapter {ad_name!r}")
+                continue
+            if ad_name == "webhook":
+                if not str(ad_cfg.get("url", "")).strip():
+                    url_env = str(ad_cfg.get("url_env", "")).strip()
+                    if not url_env:
+                        errors.append(f"seat {seat!r} (webhook): missing url/url_env")
+                    elif not str(env.get(url_env, "")).strip():
+                        warnings.append(f"seat {seat!r} (webhook): missing env var {url_env}")
+                bearer_env = str(ad_cfg.get("bearer_env", "")).strip()
+                sig_env = str(ad_cfg.get("signature_env", "")).strip()
+                bearer_val = str(env.get(bearer_env, "")).strip() if bearer_env else ""
+                sig_val = str(env.get(sig_env, "")).strip() if sig_env else ""
+                if bearer_env and not bearer_val:
+                    warnings.append(f"seat {seat!r} (webhook): missing env var {bearer_env}")
+                if sig_env and not sig_val:
+                    warnings.append(f"seat {seat!r} (webhook): missing env var {sig_env}")
+                if bearer_env and sig_env and bearer_env == sig_env:
+                    warnings.append(
+                        f"seat {seat!r} (webhook): bearer_env and signature_env share {bearer_env}; use separate secrets"
+                    )
+                elif bearer_val and sig_val and bearer_val == sig_val:
+                    warnings.append(
+                        f"seat {seat!r} (webhook): {bearer_env} and {sig_env} hold the same secret value; use distinct secrets"
+                    )
+            elif ad_name == "agy_http":
+                addr_env = str(ad_cfg.get("address_env", "ANTIGRAVITY_LS_ADDRESS")).strip()
+                csrf_env = str(ad_cfg.get("csrf_env", "ANTIGRAVITY_CSRF_TOKEN")).strip()
+                if not str(env.get(addr_env, "")).strip():
+                    warnings.append(f"seat {seat!r} (agy_http): missing env var {addr_env}")
+                if not str(env.get(csrf_env, "")).strip():
+                    warnings.append(f"seat {seat!r} (agy_http): missing env var {csrf_env}")
+    return errors, warnings
+
+
+def lint_config(config: dict[str, Any], environ: Mapping[str, str] | None = None) -> list[str]:
+    """Validate router.json seats against required env vars, adapter names, and secret-hygiene rules."""
+    errors, warnings = lint_config_detailed(config, environ=environ)
+    return errors + warnings
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Event-driven push router for agent-bus.")
     ap.add_argument("--bus-root", help="Override AGENT_BUS_ROOT")
@@ -996,6 +1298,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--init", action="store_true", help="Initialize cursor to current EOF without dispatching old events")
     ap.add_argument("--go", action="store_true", help="Actually deliver events (default is dry-run)")
     ap.add_argument("--retry-failed", action="store_true", help="Only retry due failed deliveries (requires --go to deliver)")
+    ap.add_argument("--check-config", action="store_true", help="Lint router.json structure (fatal) and env/hygiene (warnings), then exit")
+    ap.add_argument("--strict-config", action="store_true", help="With --check-config, treat env/hygiene warnings as fatal")
+    ap.add_argument("--env-file", help="Optional dotenv file to load before --check-config")
     args = ap.parse_args(argv)
 
     root = bus_root(args.bus_root)
@@ -1010,6 +1315,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"bus_router: config not found at {cfg_path} (see examples/router.example.json)", file=sys.stderr)
         return 2
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    if args.check_config:
+        check_env = dict(os.environ)
+        if args.env_file:
+            env_path = Path(args.env_file).expanduser()
+            if not env_path.is_file():
+                print(f"bus_router: env file not found at {env_path}", file=sys.stderr)
+                return 2
+            check_env.update(_load_env_file(env_path))
+        errors, warnings = lint_config_detailed(config, environ=check_env)
+        for err in errors:
+            print(f"config error: {err}", file=sys.stderr)
+        for warn in warnings:
+            print(f"config warning: {warn}", file=sys.stderr)
+        if not errors and not warnings:
+            print("bus_router: config ok")
+        if errors or (args.strict_config and warnings):
+            return 1
+        return 0
 
     results = route_pending(root, config, dry_run=not args.go, retry_only=args.retry_failed)
     for r in results:
