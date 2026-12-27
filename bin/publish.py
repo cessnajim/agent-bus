@@ -294,6 +294,8 @@ def main() -> int:
                 # Parks: open/cleared rows keyed by source_id or item_id.
                 if state_name == "parks":
                     chase.apply_parks_row(cur, refs, event, args.key, args.actor)
+                if state_name == "pcc_bugs":
+                    chase.apply_pcc_bug_row(cur, refs, event, args.key, args.actor)
                 if args.topic == "chase.owed" and refs.get("stall_id") is not None:
                     chase.apply_owed_row(cur, refs, event, args.key, args.actor)
                 atomic_write_json(state_path, cur)

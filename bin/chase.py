@@ -622,6 +622,82 @@ def apply_parks_row(cur: dict, refs: dict, event: dict, key: str, actor: str) ->
     cur["open_count"] = sum(1 for row in parks_map.values() if row.get("status") == "open")
 
 
+PCC_BUG_OPEN_STATUSES = ("new", "triaged", "in_progress")
+_PCC_BUG_OPTIONAL_REFS = (
+    "fingerprint",
+    "app_version",
+    "reporter_agent",
+    "s3_key",
+    "github_issue",
+    "work_id",
+    "pr",
+    "receipt_sha256",
+    "report_path",
+)
+
+
+def apply_pcc_bug_row(cur: dict, refs: dict, event: dict, key: str, actor: str) -> None:
+    """Upsert a PointCloudCraft bug row and recompute open/severity/component counters."""
+    raw_id = refs.get("bug_id")
+    if raw_id in (None, ""):
+        return
+    bid = str(raw_id)
+    bugs_map = cur.setdefault("bugs", {})
+    prev = bugs_map.get(bid) if isinstance(bugs_map.get(bid), dict) else {}
+    ts = event.get("ts")
+
+    try:
+        prev_occ = int(prev.get("occurrences") or 1) if prev else 0
+    except (TypeError, ValueError):
+        prev_occ = 1
+    try:
+        new_occ = int(refs.get("occurrences") or 1)
+    except (TypeError, ValueError):
+        new_occ = 1
+
+    row: dict = {
+        "bug_id": bid,
+        "severity": str(refs.get("severity") or prev.get("severity") or "medium"),
+        "component": str(refs.get("component") or prev.get("component") or "other"),
+        "title": str(refs.get("title") or prev.get("title") or ""),
+        "status": str(refs.get("status") or prev.get("status") or "new"),
+        "source": str(refs.get("source") or prev.get("source") or "external_cli"),
+        "occurrences": max(prev_occ, new_occ, 1),
+        "first_seen_at": prev.get("first_seen_at") or ts,
+        "last_seen_at": ts,
+        "updated_at": ts,
+        "last_key": key,
+        "last_actor": actor,
+    }
+    for field in _PCC_BUG_OPTIONAL_REFS:
+        if refs.get(field) not in (None, ""):
+            row[field] = refs[field]
+        elif prev.get(field) not in (None, ""):
+            row[field] = prev[field]
+    if event.get("note"):
+        row["note"] = event["note"]
+    elif prev.get("note"):
+        row["note"] = prev["note"]
+
+    bugs_map[bid] = row
+
+    open_rows = [
+        r for r in bugs_map.values() if isinstance(r, dict) and r.get("status") in PCC_BUG_OPEN_STATUSES
+    ]
+    by_severity: dict[str, int] = {}
+    by_component: dict[str, int] = {}
+    for r in open_rows:
+        sev = str(r.get("severity") or "medium")
+        comp = str(r.get("component") or "other")
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        by_component[comp] = by_component.get(comp, 0) + 1
+
+    cur["total_count"] = len(bugs_map)
+    cur["open_count"] = len(open_rows)
+    cur["by_severity"] = by_severity
+    cur["by_component"] = by_component
+
+
 def _read_json(path: Path) -> dict:
     if not path.exists():
         return {}
