@@ -32,13 +32,9 @@ def test_resolve_opp_id_matches_source_id_title_packet_and_derives_new():
         ],
     }
     assert ge.find_company(tracker["companies"], "Geotab Inc")["id"] == "geotab"
-    # Match by source_id
     assert ge.resolve_opp_id(tracker, "Geotab", "Other Title", "gh-123", "", "") == "geotab-head-domain"
-    # Match by company + title
     assert ge.resolve_opp_id(tracker, "Geotab", "Head of Domain, Product & Engineering", "new-id", "", "") == "geotab-head-domain"
-    # Match by packet_path basename matching company slug
     assert ge.resolve_opp_id(tracker, "Cerence", "Principal PM", "cer-1", "/workspace/packets/cerence-principal-pm", "") == "cerence-principal-pm"
-    # Derive new opp_id when no existing match
     assert ge.resolve_opp_id(tracker, "Optimizely", "Vice President of Engineering", "opt-1", "", "") == "optimizely-vp-engineering"
 
 
@@ -53,15 +49,15 @@ def test_upsert_opportunity_and_company_idempotent():
     }
     opp_id = ge.derive_opp_id(refs["company"], refs["role"])
     action1 = ge.upsert_opportunity(tracker, opp_id, refs, "2026-12-26", "bus-key-1", "Job Search")
-    assert action1 in ("created", "inserted", "updated")
+    assert action1 == "inserted"
     ge.upsert_company(tracker, refs, "2026-12-26", opp_id, "bus-key-1")
     assert len(tracker["opportunities"]) == 1
     assert len(tracker["companies"]) == 1
     assert ge.submitted_count(tracker) == 1
 
-    # Advance status to screen, then re-run upsert with same opp_id -> must not regress status or duplicate
     tracker["opportunities"][0]["status"] = "screen"
-    ge.upsert_opportunity(tracker, opp_id, refs, "2026-12-26", "bus-key-1", "Job Search")
+    action2 = ge.upsert_opportunity(tracker, opp_id, refs, "2026-12-26", "bus-key-1", "Job Search")
+    assert action2 == "updated"
     ge.upsert_company(tracker, refs, "2026-12-26", opp_id, "bus-key-1")
     assert len(tracker["opportunities"]) == 1
     assert len(tracker["companies"]) == 1
@@ -69,7 +65,7 @@ def test_upsert_opportunity_and_company_idempotent():
     assert tracker["opportunities"][0]["submitted_on"] == "2026-12-26"
 
 
-def test_main_end_to_end_and_idempotency(tmp_path: Path, monkeypatch):
+def test_main_end_to_end_and_events_idempotency(tmp_path: Path, monkeypatch):
     tracker_path = tmp_path / "tracker.json"
     events_path = tmp_path / "events.jsonl"
     tracker_path.write_text(json.dumps({"companies": [], "opportunities": [], "meta": {}}))
@@ -94,40 +90,49 @@ def test_main_end_to_end_and_idempotency(tmp_path: Path, monkeypatch):
     }
     ev_json = json.dumps(event)
 
-    # Dry run does not mutate tracker or events
     monkeypatch.setattr(sys, "argv", ["ge_sync_from_fte_submit.py", "--event-json", ev_json, "--dry-run", "--skip-publish"])
-    rc_dry = ge.main()
-    assert rc_dry == 0
+    assert ge.main() == 0
     assert json.loads(tracker_path.read_text())["opportunities"] == []
     assert not events_path.exists()
 
-    # Real run creates opp + company + event row
     monkeypatch.setattr(sys, "argv", ["ge_sync_from_fte_submit.py", "--event-json", ev_json, "--skip-publish"])
-    rc1 = ge.main()
-    assert rc1 == 0
+    assert ge.main() == 0
     t1 = json.loads(tracker_path.read_text())
     assert len(t1["opportunities"]) == 1
     assert t1["opportunities"][0]["submitted_on"] == "2026-12-27"
-    assert events_path.exists()
+    assert len(events_path.read_text().splitlines()) == 1
 
-    # Second run is idempotent on tracker counts
+    # Second run is idempotent on both tracker and events.jsonl
     monkeypatch.setattr(sys, "argv", ["ge_sync_from_fte_submit.py", "--event-json", ev_json, "--skip-publish"])
-    rc2 = ge.main()
-    assert rc2 == 0
+    assert ge.main() == 0
     t2 = json.loads(tracker_path.read_text())
     assert len(t2["opportunities"]) == 1
     assert len(t2["companies"]) == 1
+    assert len(events_path.read_text().splitlines()) == 1
 
 
-def test_main_missing_required_refs_soft_fails(tmp_path: Path, monkeypatch):
+def test_main_missing_refs_soft_fails_and_missing_or_corrupt_tracker_hard_fails(tmp_path: Path, monkeypatch):
     tracker_path = tmp_path / "tracker.json"
-    tracker_path.write_text(json.dumps({"companies": [], "opportunities": [], "meta": {}}))
     monkeypatch.setattr(ge, "PIPELINE", tmp_path)
     monkeypatch.setattr(ge, "TRACKER", tracker_path)
     monkeypatch.setattr(ge, "EVENTS", tmp_path / "events.jsonl")
 
+    valid_ev = json.dumps({
+        "topic": "fte.submit",
+        "actor": "Job Search",
+        "refs": {"company": "Acme", "role": "VP Eng", "source_id": "a1", "packet_path": "/tmp/p"},
+    })
+    # Missing tracker.json -> hard fail (non-zero)
+    monkeypatch.setattr(sys, "argv", ["ge_sync_from_fte_submit.py", "--event-json", valid_ev, "--skip-publish"])
+    assert ge.main() != 0
+
+    # Corrupt tracker.json -> hard fail (non-zero)
+    tracker_path.write_text("{corrupt")
+    assert ge.main() != 0
+
+    # Missing required refs with valid tracker -> soft fail (0)
+    tracker_path.write_text(json.dumps({"companies": [], "opportunities": [], "meta": {}}))
     bad_ev = json.dumps({"topic": "fte.submit", "actor": "Job Search", "refs": {"company": "OnlyCo"}})
     monkeypatch.setattr(sys, "argv", ["ge_sync_from_fte_submit.py", "--event-json", bad_ev, "--skip-publish"])
-    rc = ge.main()
-    assert rc == 0  # soft_fail returns 0 so publish hook does not block fte.submit
+    assert ge.main() == 0
     assert json.loads(tracker_path.read_text())["opportunities"] == []

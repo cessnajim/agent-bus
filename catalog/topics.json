@@ -1411,7 +1411,7 @@
     }
   },
   "updated_at": "2026-12-27",
-  "updated_note": "Harness optimization pass (2026-12-27): unified CLI push/pull policy, marked dormant topics, replaced retired agent names in notes, and moved changelog history to git.",
+  "updated_note": "Harness optimization pass (Jim 2026-12-27 t644u): unified CLI push/pull policy, marked quiet/hold topics with advisory dormant:true, replaced retired agent names in notes, and moved changelog history to git.",
   "agents": {
     "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
     "Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
@@ -1434,7 +1434,7 @@
   },
   "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora with no Grok Bot agent id: CLI seats are pushed when the router is up, pull otherwise. publish.py never DMs them directly and never puts them in must_act. See external_actors.",
   "coverage": {
-    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block. opportunity_driven=true (Jim 2026-12-17): the lane only publishes when a deal or call happens, so deal-event silence is not a fault. Liveness = the newest of its last bus event and its last shared context-log line (coverage.liveness_log_dirs, or $AGENT_BUS_LIVENESS_DIR). Status LIVE_NO_DEALS when liveness is within silent_days; OPPORTUNITY_QUIET (reported, never flagged, watchdog exit stays 0) when no liveness proof is readable. Optional liveness_snapshot (bus-relative json, written by bin/buscov.py snapshot-liveness on the box) is used when no log dir exists.",
+    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block. opportunity_driven=true (Jim 2026-12-17): the lane only publishes when a deal or call happens, so deal-event silence is not a fault. Liveness = the newest of its last bus event and its last shared context-log line (coverage.liveness_log_dirs, or $AGENT_BUS_LIVENESS_DIR). Status LIVE_NO_DEALS when liveness is within silent_days; OPPORTUNITY_QUIET (reported, never flagged, watchdog exit stays 0) when no liveness proof is readable. Optional liveness_snapshot (bus-relative json, written by bin/buscov.py snapshot-liveness on the box) is used when no log dir exists. Liveness also reads overwritten watch heartbeat JSONs from coverage.heartbeat_dirs, AGENT_BUS_HEARTBEAT_DIR, or <liveness_dir>/heartbeats.",
     "system_actors": [
       "agent-bus-hook",
       "day-ledger",
