@@ -37,10 +37,11 @@ def stalls(events):
 class Catalog(unittest.TestCase):
     def test_both_topics_open_to_every_coding_seat(self):
         for topic in ("work.owed", "work.done"):
-            self.assertEqual(T[topic]["publishers"], SEATS, topic)
-            self.assertEqual(T[topic]["subscribers"], SEATS, topic)
             for seat in SEATS:
+                self.assertIn(seat, T[topic]["publishers"], (topic, seat))
                 self.assertIn(seat, CAT["agents"], seat)
+            self.assertEqual(T[topic]["subscribers"], SEATS, topic)
+        self.assertIn("release-sweep", T["work.owed"]["publishers"])
 
     def test_required_refs(self):
         self.assertEqual(T["work.owed"]["required_refs"], ["work_id", "owner", "repo", "done"])

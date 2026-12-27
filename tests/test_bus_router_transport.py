@@ -425,14 +425,18 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("test-secret-value", stored + self.logs.getvalue())
         self.assertNotIn("http://127.0.0.1:1/test-hook", stored + self.logs.getvalue())
 
-    def test_corrupt_failure_state_does_not_advance_cursor(self):
+    def test_corrupt_failure_state_is_quarantined_and_routing_continues(self):
         d = self.root / "state/router"
         d.mkdir(parents=True)
         (d / "failed.json").write_text("{broken")
         self.add(self.event())
-        with self.assertRaises(json.JSONDecodeError):
-            self.run_router()
-        self.assertFalse((d / "cursor.json").exists())
+        res = self.run_router()
+        self.assertEqual([r.status for r in res], ["delivered"])
+        self.assertTrue((d / "cursor.json").exists())
+        quarantined = list(d.glob("failed.json.corrupt-*"))
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.alerts[0]["refs"]["status"], "corrupt_state_quarantined")
 
 
 if __name__ == "__main__":

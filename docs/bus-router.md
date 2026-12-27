@@ -52,8 +52,11 @@ If Herdr rejects a prompt before sending it, the router falls back. If submissio
 
 Failed live deliveries are stored in `state/router/failed.json` (default limit 200 entries).
 There are 4 attempts in total by default, with delays of 60, 120, and 240 seconds.
-Every live run retries due entries. `--retry-failed` processes only retries; add `--go` to deliver.
-`agent-bus-router-retry.timer` runs these retries every minute:
+Every live run retries due entries and delivers new events. `--retry-failed` processes only retries; add `--go` to deliver.
+`bus_router.py --config <path> --check-config [--strict-config] [--env-file <path>]` validates adapter structure (fatal) and required env vars / secret hygiene (warnings unless `--strict-config` is passed), and is wired into `agent-bus-router.service` via `ExecStartPre=-`.
+Incomplete trailing JSONL lines without a newline pause the cursor until flushed; if a crashed writer leaves a partial line that merges with a later newline-terminated event, the malformed line is logged to stderr and skipped.
+
+`agent-bus-router-retry.timer` runs a full pass every minute (without `--retry-failed`) so events published while a path-triggered run is busy are picked up on the next tick:
 
     cp docs/systemd/agent-bus-router-retry.{service,timer} ~/.config/systemd/user/
     systemctl --user daemon-reload

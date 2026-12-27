@@ -1243,7 +1243,8 @@
         "OAWJ Shop",
         "Claude Code",
         "Antigravity",
-        "Grok CLI"
+        "Grok CLI",
+        "release-sweep"
       ],
       "subscribers": [
         "Admin",
@@ -1427,7 +1428,8 @@
       "day-ledger",
       "Jim",
       "Grok Bot",
-      "bus-router"
+      "bus-router",
+      "release-sweep"
     ],
     "actor_aliases": {
       "fte-apply": "Job Search",
