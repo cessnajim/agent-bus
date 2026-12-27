@@ -129,6 +129,10 @@ def findings(catalog: dict) -> list[str]:
         if list(enums) != ["done", "dropped"]:
             out.append("work.done: ref_enums.outcome must be ['done', 'dropped']")
 
+    for tname, tmeta in topics.items():
+        if isinstance(tmeta, dict) and "dormant" in tmeta and not isinstance(tmeta["dormant"], bool):
+            out.append(f"{tname}: dormant must be a boolean")
+
     return out
 
 

@@ -56,7 +56,7 @@ Every live run retries due entries and delivers new events. `--retry-failed` pro
 `bus_router.py --config <path> --check-config [--strict-config] [--env-file <path>]` validates adapter structure (fatal) and required env vars / secret hygiene (warnings unless `--strict-config` is passed), and is wired into `agent-bus-router.service` via `ExecStartPre=-`.
 Incomplete trailing JSONL lines without a newline pause the cursor until flushed; if a crashed writer leaves a partial line that merges with a later newline-terminated event, the malformed line is logged to stderr and skipped.
 
-`agent-bus-router-retry.timer` runs a full pass every minute (without `--retry-failed`) so events published while a path-triggered run is busy are picked up on the next tick:
+`agent-bus-router-retry.timer` runs a full pass every 15 minutes (`OnCalendar=*:0/15`, without `--retry-failed`) while `agent-bus-router.path` handles instant delivery on new events. On a quiet bus, due retries wait for the next 15-minute tick (so four attempts take up to ~45 minutes). After merging unit updates, reinstall and reload:
 
     cp docs/systemd/agent-bus-router-retry.{service,timer} ~/.config/systemd/user/
     systemctl --user daemon-reload
@@ -64,7 +64,9 @@ Incomplete trailing JSONL lines without a newline pause the cursor until flushed
 
 The first failure publishes one `alert.router_delivery_failed` event per event and seat.
 Failures delivering to Grok Bot or to a specialist relayed through Grok Bot are recorded and logged,
-but do not publish an alert.
+but do not publish an alert (to prevent infinite alert loops). To ensure Grok Bot webhook outages cannot
+leave relayed seats silently dark, `bin/webhook_health.py` (also invoked by `bin/bus_watchdog.py`)
+independently checks `state/router/failed.json` (ignoring rate-limited deferrals and dead letters older than 48h via `--dead-letter-max-age-hours`) and supports `--probe` for HTTP reachability.
 
 Specialist seats with `relay_via: "Grok Bot"` inherit that seat's webhook settings.
 Their payload includes `seat`, `target_agent_id`, `relay_via`, and the original `refs`.

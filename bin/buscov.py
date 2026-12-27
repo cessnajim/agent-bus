@@ -98,19 +98,72 @@ def _log_day(path: Path):
     return date.fromisoformat(m.group(1)) if m else None
 
 
-def context_log_liveness(catalog: dict, root: Path) -> dict:
-    """agent -> {'date': 'YYYY-MM-DD', 'source': ...} from shared context-log lines.
+def _extract_heartbeat_date(data: dict, today: date) -> str | None:
+    for key in ("last_run", "ts", "updated_at", "date", "last_hit"):
+        val = data.get(key)
+        if not isinstance(val, str):
+            continue
+        s = val.strip()
+        if not s:
+            continue
+        parsed_day: date | None = None
+        if len(s) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            try:
+                parsed_day = date.fromisoformat(s)
+            except ValueError:
+                parsed_day = None
+        else:
+            dt = chase.parse_ts(s)
+            if dt is not None:
+                parsed_day = dt.astimezone(chase.BUS_TZ).date()
+        if parsed_day is not None:
+            if parsed_day > today + timedelta(days=1):
+                return None
+            if parsed_day > today:
+                parsed_day = today
+            return parsed_day.isoformat()
+    return None
 
-    Liveness is separate from deal events (Jim 2026-12-17): a lane that logs its
-    hourly sweep in /workspace/context-log/YYYY-MM-DD.md is alive even when no
-    deal event reaches the bus. Reads coverage.liveness_log_dirs (env
-    AGENT_BUS_LIVENESS_DIR overrides, ':'-separated). When no log dir is readable
-    (the bus host has no /workspace), falls back to coverage.liveness_snapshot,
-    a json {agent: 'YYYY-MM-DD'} written by `buscov.py snapshot-liveness` where
-    the logs live. Line shape: '- <time>, <Agent>[ (watch)]: ...'.
+
+def _heartbeat_dirs(catalog: dict, log_dirs: list[Path], explicit_dirs: list[Path] | None = None) -> list[Path]:
+    cov = catalog.get("coverage", {})
+    dirs: list[Path] = []
+    if explicit_dirs:
+        dirs.extend(Path(d).expanduser() for d in explicit_dirs)
+    env_hb = __import__("os").environ.get("AGENT_BUS_HEARTBEAT_DIR", "").strip()
+    if env_hb:
+        dirs.extend(Path(d).expanduser() for d in env_hb.split(":") if d.strip())
+    for d in cov.get("heartbeat_dirs") or []:
+        dirs.append(Path(d).expanduser())
+    for ld in log_dirs:
+        dirs.append(ld / "heartbeats")
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for d in dirs:
+        s = str(d)
+        if s not in seen:
+            seen.add(s)
+            uniq.append(d)
+    return uniq
+
+
+def context_log_liveness(
+    catalog: dict,
+    root: Path,
+    heartbeat_dirs: list[Path] | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """agent -> {'date': 'YYYY-MM-DD', 'source': ...} from context-log lines,
+    overwritten watch heartbeat files (heartbeats/*.json), and liveness snapshot.
+
+    Reads daily logs from coverage.liveness_log_dirs (env AGENT_BUS_LIVENESS_DIR
+    overrides), overwritten per-watch heartbeat JSONs from coverage.heartbeat_dirs
+    (env AGENT_BUS_HEARTBEAT_DIR overrides, plus <liveness_dir>/heartbeats), and
+    merges coverage.liveness_snapshot when no daily log dir is readable.
     """
     cov = catalog.get("coverage", {})
     agents_cfg = cov.get("agents", {})
+    today = (now or chase.bus_now()).astimezone(chase.BUS_TZ).date()
     name_to_agent: dict[str, str] = {}
     for agent, cfg in agents_cfg.items():
         for n in [agent] + list(cfg.get("context_log_names") or []):
@@ -120,11 +173,11 @@ def context_log_liveness(catalog: dict, root: Path) -> dict:
     env = __import__("os").environ.get("AGENT_BUS_LIVENESS_DIR", "").strip()
     dirs = [Path(d).expanduser() for d in (env.split(":") if env else cov.get("liveness_log_dirs") or [])]
     out: dict[str, dict] = {}
-    readable = False
+    logs_readable = False
     for d in dirs:
         if not d.is_dir():
             continue
-        readable = True
+        logs_readable = True
         for f in sorted(d.glob("*.md")):
             day = _log_day(f)
             if not day:
@@ -143,7 +196,7 @@ def context_log_liveness(catalog: dict, root: Path) -> dict:
                 prev = out.get(agent)
                 if prev is None or day.isoformat() > prev["date"]:
                     out[agent] = {"date": day.isoformat(), "source": f"context-log {f.name}"}
-    if not readable:
+    if not logs_readable:
         snap = cov.get("liveness_snapshot")
         sp = (root / snap) if snap else None
         if sp and sp.exists():
@@ -155,7 +208,36 @@ def context_log_liveness(catalog: dict, root: Path) -> dict:
                 if isinstance(val, dict):
                     val = val.get("date")
                 if isinstance(val, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val[:10]):
-                    out[canonical_actor(agent, catalog)] = {"date": val[:10], "source": f"liveness snapshot {snap}"}
+                    try:
+                        d_snap = date.fromisoformat(val[:10])
+                    except ValueError:
+                        continue
+                    if d_snap > today:
+                        d_snap = today
+                    canon = canonical_actor(agent, catalog)
+                    prev = out.get(canon)
+                    if prev is None or d_snap.isoformat() > prev["date"]:
+                        out[canon] = {"date": d_snap.isoformat(), "source": f"liveness snapshot {snap}"}
+    for hd in _heartbeat_dirs(catalog, dirs, heartbeat_dirs):
+        if not hd.is_dir():
+            continue
+        for f in sorted(hd.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            day_str = _extract_heartbeat_date(data, today)
+            if not day_str:
+                continue
+            raw_agent = data.get("agent") or data.get("owner") or f.stem
+            agent = name_to_agent.get(_key(raw_agent))
+            if not agent:
+                continue
+            prev = out.get(agent)
+            if prev is None or day_str > prev["date"]:
+                out[agent] = {"date": day_str, "source": f"heartbeat {f.name}"}
     return out
 
 
@@ -283,12 +365,12 @@ def hygiene(catalog: dict, events: list[dict]) -> list[dict]:
     return [{"raw": r, "canonical": canonical_actor(r, catalog), "events": n} for r, n in sorted(seen.items())]
 
 
-def build_report(root: Path | None = None, now: datetime | None = None, days: int = 3, lookback: int = 7) -> dict:
+def build_report(root: Path | None = None, now: datetime | None = None, days: int = 3, lookback: int = 7, heartbeat_dirs: list[Path] | None = None) -> dict:
     root = root or chase.bus_root()
     now = now or chase.bus_now()
     catalog = json.loads((root / "catalog" / "topics.json").read_text())
     events = load_all_events(root / "events")
-    liveness = context_log_liveness(catalog, root)
+    liveness = context_log_liveness(catalog, root, heartbeat_dirs=heartbeat_dirs, now=now)
     rows = agent_rows(catalog, events, now, days, liveness)
     missing = missing_downstream(catalog, events, now, max(lookback, days))
     flags = [r for r in rows if r["status"] in ("SILENT", "NEVER")]
@@ -318,7 +400,7 @@ def render_table(rep: dict) -> str:
         age = "-" if r["age_days"] is None else str(r["age_days"])
         flag = {"SILENT": f"SILENT {r['age_days']}d", "NEVER": "NEVER published"}.get(r["status"], r["status"])
         lines.append(f"{r['agent']:<21} {_fmt_last(r):<19} {age:>4} {r['threshold_days']:>4} {r['events_in_window']:>4} {r['events_total']:>5}  {flag}")
-    lines += ["", "age = days since last real event (business days for FTE Apply); thr = silent_days; "
+    lines += ["", "age = days since last real event (business days for Job Search); thr = silent_days; "
               "bus.test and test=true events are ignored."]
     if rep["missing_downstream"]:
         lines += ["", "Critic PASS with no downstream event past SLA:"]

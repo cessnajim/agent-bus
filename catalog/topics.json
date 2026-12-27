@@ -129,7 +129,7 @@
         "do_not_reprompt"
       ],
       "state_file": "parks",
-      "done_means": "Open parks readable via busctl state parks; FTE Apply skips reopen while status=open; Jim not re-pinged when do_not_reprompt=true"
+      "done_means": "Open parks readable via busctl state parks; Job Search skips reopen while status=open; Jim not re-pinged when do_not_reprompt=true"
     },
     "critic.pass": {
       "description": "Writing Critic PASS on an FTE / marketplace employment packet",
@@ -168,7 +168,7 @@
           "must_act": []
         }
       ],
-      "must_act_note": "lane=fte (or blank) wakes FTE Apply; warm_note wakes Admin to show Jim (Jim sends).",
+      "must_act_note": "lane=fte (or blank) wakes Job Search; warm_note wakes Admin to show Jim (Jim sends).",
       "required_refs": [
         "company",
         "role",
@@ -291,14 +291,14 @@
           ]
         }
       ],
-      "must_act_note": "v8 (2026-11-02): Latah Dispatch / NIL site copy -> North Idaho Labs (owns the NIL sites; implements as a draft PR, Jim merges). Matched first by asset prefix latah-dispatch* / news-latah* (whatever lane Critic used, e.g. seo or content_studio), or lane nil/north_idaho_labs/latah/latah_dispatch/news_latah/nil_site. Content Studio (weekly Latah check + SEO, proposes the copy) pulls as subscriber. Previously these fell through to the Admin default. Owner names now: Content Studio (youtube/social/listing/dam/shorts/oawj_shop/adobe_stock), OAWJ Shop (outreach/email/exclusive/licensing/sales), Consulting (marketplace/catalant/btg/evona/truebridge/investment); unknown lane -> Admin routes. Asset owner lane only: Marketing (youtube/social/listing/dam/shorts/oawj_shop), Sales (outreach/email/exclusive...), Investment (marketplace/catalant/btg/evona/truebridge); unknown lane -> Admin routes. v7 (2026-10-23): lanes oawj_youtube/adobe_stock->Marketing, oawj_licensing/oawj_sales->Sales, investment->Investment were falling through to Admin.",
+      "must_act_note": "v8 (2026-11-02): Latah Dispatch / NIL site copy -> North Idaho Labs (owns the NIL sites; implements as a draft PR, Jim merges). Matched first by asset prefix latah-dispatch* / news-latah* (whatever lane Critic used, e.g. seo or content_studio), or lane nil/north_idaho_labs/latah/latah_dispatch/news_latah/nil_site. Content Studio (weekly Latah check + SEO, proposes the copy) pulls as subscriber. Previously these fell through to the Admin default. Owner names now: Content Studio (youtube/social/listing/dam/shorts/oawj_shop/adobe_stock), OAWJ Shop (outreach/email/exclusive/licensing/sales), Consulting (marketplace/catalant/btg/evona/truebridge/investment); unknown lane -> Admin routes. Asset owner lane only: Content Studio (youtube/social/listing/dam/shorts/oawj_shop), OAWJ Shop (outreach/email/exclusive...), Consulting (marketplace/catalant/btg/evona/truebridge); unknown lane -> Admin routes. v7 (2026-10-23): lanes oawj_youtube/adobe_stock->Content Studio, oawj_licensing/oawj_sales->OAWJ Shop, investment->Consulting were falling through to Admin.",
       "required_refs": [
         "lane",
         "packet_path",
         "asset"
       ],
       "state_file": null,
-      "done_means": "Owning lane executes standing send/publish auth or surfaces Jim-only blocker; FTE Apply does not wake"
+      "done_means": "Owning lane executes standing send/publish auth or surfaces Jim-only blocker; Job Search does not wake"
     },
     "catalant.email_confirmed": {
       "description": "Catalant preferred-email confirm clicked",
@@ -317,7 +317,8 @@
         "email"
       ],
       "state_file": "catalant",
-      "done_means": "Investment knows preferred email is live; no further Resend loops"
+      "done_means": "Consulting knows preferred email is live; no further Resend loops",
+      "dormant": true
     },
     "catalant.pitch_submitted": {
       "description": "Catalant pitch submitted under send-auth",
@@ -333,7 +334,7 @@
       "must_act": [
         "Consulting"
       ],
-      "must_act_note": "Actor is dropped from the DM list, so Investment self-publishes DM no one; Admin pulls at ledger.",
+      "must_act_note": "Actor is dropped from the DM list, so Consulting self-publishes DM no one; Admin pulls at ledger.",
       "required_refs": [
         "opportunity_id",
         "band"
@@ -362,7 +363,7 @@
         "target"
       ],
       "state_file": "ws",
-      "done_means": "FTE Apply is harvesting, or an honest empty inventory is recorded (refs.inventory=empty on this topic). submitted is the absolute day count. One publisher for short: Admin or day-ledger only (FTE Apply uses busctl stall; may publish inventory=empty once to clear). Duplicate short with unchanged submitted/target inside follow_through.debounce_minutes is hard-blocked (publish status=debounced) unless this is the first inventory=empty after a non-empty short. Chase proof is a later fte.submit or inventory=empty, not a chat ack.",
+      "done_means": "Job Search is harvesting, or an honest empty inventory is recorded (refs.inventory=empty on this topic). submitted is the absolute day count. One publisher for short: Admin or day-ledger only (Job Search uses busctl stall; may publish inventory=empty once to clear). Duplicate short with unchanged submitted/target inside follow_through.debounce_minutes is hard-blocked (publish status=debounced) unless this is the first inventory=empty after a non-empty short. Chase proof is a later fte.submit or inventory=empty, not a chat ack.",
       "chase": {
         "owner": "Job Search",
         "expect": [
@@ -410,7 +411,8 @@
         "theme"
       ],
       "state_file": "adobe",
-      "done_means": "Contributor shows In review for the batch; day ledger notes pending review"
+      "done_means": "Contributor shows In review for the batch; day ledger notes pending review",
+      "dormant": true
     },
     "adobe.review_logged": {
       "description": "Adobe Stock review email (or Contributor scrape) logged to the fail-log with counts",
@@ -431,7 +433,8 @@
         "log_path"
       ],
       "state_file": "adobe",
-      "done_means": "Row appended to adobe-stock rejections fail-log; if rejected>0 and verbatim reasons missing, state.reasons_pending=true"
+      "done_means": "Row appended to adobe-stock rejections fail-log; if rejected>0 and verbatim reasons missing, state.reasons_pending=true",
+      "dormant": true
     },
     "adobe.reject_reasons_captured": {
       "description": "Verbatim Contributor reject reasons scraped; harvest gates updated",
@@ -446,14 +449,15 @@
       "must_act": [
         "Content Studio"
       ],
-      "must_act_note": "Marketing gates the next DAM upload.",
+      "must_act_note": "Content Studio gates the next DAM upload.",
       "required_refs": [
         "date",
         "rejected_count",
         "top_tags"
       ],
       "state_file": "adobe",
-      "done_means": "Verbatim reasons in fail-log; state.reasons_pending=false; next DAM upload unblocked on reason gap"
+      "done_means": "Verbatim reasons in fail-log; state.reasons_pending=false; next DAM upload unblocked on reason gap",
+      "dormant": true
     },
     "shop.order_received": {
       "description": "outandaboutwithjim.com / Stripe shop order received",
@@ -476,10 +480,11 @@
         "amount"
       ],
       "state_file": "shop",
-      "done_means": "Ops acknowledged; Sales pinged if print/extended/exclusive"
+      "done_means": "Admin acknowledged; OAWJ Shop pinged if print/extended/exclusive",
+      "dormant": true
     },
     "shop.exclusive_draft_ready": {
-      "description": "Sales exclusive/print/extended outreach draft ready (Critic lane); standing send-auth after Critic PASS",
+      "description": "OAWJ Shop exclusive/print/extended outreach draft ready (Critic lane); standing send-auth after Critic PASS",
       "publishers": [
         "OAWJ Shop",
         "Admin"
@@ -491,14 +496,15 @@
       "must_act": [
         "OAWJ Shop"
       ],
-      "must_act_note": "Sales sends under standing auth after Critic PASS.",
+      "must_act_note": "OAWJ Shop sends under standing auth after Critic PASS.",
       "required_refs": [
         "prospect",
         "asset",
         "draft_path"
       ],
       "state_file": "shop",
-      "done_means": "After Critic PASS, Sales/Admin may send From Jim Coleman <contact@northidaholabs.com> under standing auth (Jim 2026-10-17; replies Jim sends himself go From jim@); publish shop.exclusive_sent; Admin FYI after the fact. Jim only for strategy/pricing/exceptions."
+      "done_means": "After Critic PASS, OAWJ Shop/Admin may send From Jim Coleman <contact@northidaholabs.com> under standing auth (Jim 2026-10-17; replies Jim sends himself go From jim@); publish shop.exclusive_sent; Admin FYI after the fact. Jim only for strategy/pricing/exceptions.",
+      "dormant": true
     },
     "shop.exclusive_sent": {
       "description": "exclusive/print/extended/licensing outreach SENT (From contact@northidaholabs.com for the licensing run; Jim's own replies From jim@)",
@@ -519,7 +525,8 @@
         "asset"
       ],
       "state_file": "shop",
-      "done_means": "Bridge/Proton send confirmed; dashboard ledger updated; Admin FYI"
+      "done_means": "Bridge/Proton send confirmed; dashboard ledger updated; Admin FYI",
+      "dormant": true
     },
     "chase.owed": {
       "description": "Primary logged a stalled next step (who owes which catalog topic, since when). The nudge is not proof.",
@@ -535,7 +542,7 @@
         "refs.owner",
         "Job Search"
       ],
-      "must_act_note": "Unchanged chase (Jim SoT lock): stall owner plus FTE Apply; refs.<key> resolves from the event.",
+      "must_act_note": "Unchanged chase (Jim SoT lock): stall owner plus Job Search; refs.<key> resolves from the event.",
       "required_refs": [
         "stall_id",
         "owed_topic",
@@ -561,7 +568,8 @@
         "trip"
       ],
       "state_file": "travel",
-      "done_means": "Trip state updated in state/travel.json; bookings are proposals until Jim confirms; Expense Manager pulls booked costs."
+      "done_means": "Trip state updated in state/travel.json; bookings are proposals until Jim confirms; Expense Manager pulls booked costs.",
+      "dormant": true
     },
     "assets.ready": {
       "description": "Stills & Clips prepped DAM stills/clips (ArtCraft CLIs) ready for hand-off; Stills & Clips does not publish",
@@ -585,7 +593,7 @@
         "for"
       ],
       "state_file": "assets",
-      "done_means": "Marketing (or the Adobe Stock flow, refs.for=adobe) picks up the assets; publishing happens in the owning lane.",
+      "done_means": "Content Studio (or the Adobe Stock flow, refs.for=adobe) picks up the assets; publishing happens in the owning lane.",
       "must_act_rules": [
         {
           "when_refs": {
@@ -596,7 +604,7 @@
           ]
         }
       ],
-      "must_act_note": "Marketing owns both the Adobe Stock upload flow and YouTube; others pull."
+      "must_act_note": "Content Studio owns both the Adobe Stock upload flow and YouTube; others pull."
     },
     "social.post": {
       "description": "Social Media repurposed OAWJ content for a non-YouTube channel (draft or posted after Writing Critic PASS + Jim)",
@@ -744,7 +752,7 @@
       "must_act": [
         "Social Media"
       ],
-      "must_act_note": "Social Media repurposes for non-YouTube channels (when unlocked); SEO Auditor and Sales pull.",
+      "must_act_note": "Social Media repurposes for non-YouTube channels (when unlocked); SEO Auditor and OAWJ Shop pull.",
       "required_refs": [
         "video_id",
         "url",
@@ -752,7 +760,7 @@
         "format"
       ],
       "state_file": "youtube",
-      "done_means": "Video is public (oEmbed 200); Critic packet key in refs.critic_key; ledger in yt-harvest updated. Social Media/SEO/Sales pull the url from the bus instead of asking Marketing."
+      "done_means": "Video is public (oEmbed 200); Critic packet key in refs.critic_key; ledger in yt-harvest updated. Social Media/SEO/OAWJ Shop pull the url from the bus instead of asking Content Studio."
     },
     "ui.cert_filed": {
       "description": "Idaho UI weekly certification filed (Unemployment). Weekly, Sunday window; confirmation number is the proof.",
@@ -914,7 +922,7 @@
       "state_file": null
     },
     "jim.ask": {
-      "description": "A question or approval waiting on Jim (mirrors /workspace/jim-asks/queue.jsonl)",
+      "description": "Optional bus mirror of a question waiting on Jim. /workspace/jim-asks/queue.jsonl is the single source of truth.",
       "publishers": [
         "Grok Bot",
         "Admin",
@@ -946,7 +954,7 @@
       "state_file": null
     },
     "jim.answer": {
-      "description": "Jim answered an ask (approve / hold / change / no)",
+      "description": "Dormant: Jim's answers live in /workspace/jim-asks/queue.jsonl (single source of truth).",
       "publishers": [
         "Grok Bot",
         "Admin",
@@ -965,7 +973,8 @@
         "answer"
       ],
       "done_means": "Owner acted on the answer (next lane event) or published learning.applied.",
-      "state_file": null
+      "state_file": null,
+      "dormant": true
     },
     "learning.proposal": {
       "description": "Evidence-backed change proposal from the Friday learning review",
@@ -1032,7 +1041,8 @@
         "kind"
       ],
       "done_means": "Reply logged against the prospect; quote or follow-up drafted for Critic if needed.",
-      "state_file": null
+      "state_file": null,
+      "dormant": true
     },
     "marketplace.outcome": {
       "description": "Marketplace or expert-network outcome (shortlisted, won, lost, call booked, call done)",
@@ -1088,7 +1098,8 @@
         "confirmation"
       ],
       "done_means": "Jim submitted it himself; confirmation path or id in refs.",
-      "state_file": null
+      "state_file": null,
+      "dormant": true
     },
     "site.deployed": {
       "description": "Public site change deployed and verified live (northidaholabs.com, atlas, news.latah, ems, OAWJ site copy)",
@@ -1202,7 +1213,8 @@
         "tracker"
       ],
       "done_means": "Decision email logged in the tracker with source path; Gmail archived if no reply is owed; next step (resubmit, accept, drop) named in refs or note.",
-      "state_file": null
+      "state_file": null,
+      "dormant": true
     },
     "site.pr_opened": {
       "description": "Public site PR opened and awaiting Jim's merge decision (via Larry); not live. Note any deploy hazard until merged.",
@@ -1293,7 +1305,7 @@
           "must_act": []
         }
       ],
-      "must_act_note": "The owner is told. Claude Code, Antigravity and Grok CLI have no Grok Bot agent id to DM, so work owed by any of them is pull-only: a session reads it on its next bus check (busctl.py inbox --actor <name>).",
+      "must_act_note": "Routes to refs.owner for Grok Bot seats. CLI seats are pushed when the router is up, pull otherwise. External CLI seats stay out of publish.py must_act (must_act=[]) so publish.py never DMs them; bus_router.py pushes wakeups when configured and busctl.py inbox is the pull fallback.",
       "required_refs": [
         "work_id",
         "owner",
@@ -1398,8 +1410,8 @@
       "done_means": "The failed delivery is recorded in state/router/failed.json and is retried or retained as a dead letter."
     }
   },
-  "updated_at": "2026-12-21",
-  "updated_note": "Inbox/ack now requires a watermark; work.done outcome is done|dropped; site.deployed and work.done accept optional ask_id. External CLI actors (claude-code, antigravity, grok-cli): pull-only inbox/ack seats, no Grok Bot agent id, never DMed, excluded from silent-agent flags. Grok CLI seat added on the same four topics as Claude Code and Antigravity (site.pr_opened, site.deployed, work.owed, work.done). Earlier: OAWJ Shop on_request (Jim 2026-12-07 'Yes, mark the shop on-request', jim.answer learning-oawj-shop-on-request-2026-12-04 / learning.proposal oawj-shop-on-request-2026-12-04): shop send run ended; every shop send waits on Jim's yes; no longer flagged SILENT. Earlier: Antigravity seat (Jim 2026-12-06 'add the seat'): may publish and pulls site.pr_opened, site.deployed, work.owed and work.done; on_request coverage; pull-only, never must_act. Earlier: NatureNet may publish site.deployed (Jim 2026-11-25 3:50 PM PT in Larry's chat: 'Yes'), answering Larry's question about adding NatureNet as a publisher; NatureNet ships naturenet.ai and the DataHub at api.naturenet.ai. rules.admin_merge added (Jim 2026-11-25 'As written, do all three'). site.deployed now requires repo and commit (Jim 2026-11-25 'Apply all three'): ten November deploys named no pull request and five came from uncommitted local files. work.owed gains optional ref brief (Jim 2026-11-25 'Yes, one click'). work.owed and work.done (Jim 2026-11-25 'Now add the owed topic to the bus'): cross-platform owed work with a done GitHub can show; the project board checks it hourly. Earlier same day: Claude Code seat (Jim 2026-11-25 'Own seat'): may publish and pulls site.pr_opened and site.deployed; on_request coverage; pull-only, never must_act.",
+  "updated_at": "2026-12-27",
+  "updated_note": "Harness optimization pass (Jim 2026-12-27 t644u): unified CLI push/pull policy, marked quiet/hold topics with advisory dormant:true, replaced retired agent names in notes, and moved changelog history to git.",
   "agents": {
     "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
     "Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
@@ -1420,9 +1432,9 @@
     "Antigravity": "antigravity-no-dm",
     "Grok CLI": "grok-cli-no-dm"
   },
-  "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code (Jim 2026-11-25 'Own seat'), Antigravity (Jim 2026-12-06 'add the seat') and Grok CLI: coding sessions on fedora; not Cursor/Grok Bot agents, so their values are not agent ids and they cannot be DMed. Pull-only: never put them in must_act. See external_actors.",
+  "agents_note": "Roster v8 (Jim 2026-11-01 'i approve all 8 suggestions'): canonical agent name -> agent id. Old names resolve through coverage.actor_aliases; see agent_renames for history. Claude Code, Antigravity, and Grok CLI are coding sessions on Fedora with no Grok Bot agent id: CLI seats are pushed when the router is up, pull otherwise. publish.py never DMs them directly and never puts them in must_act. See external_actors.",
   "coverage": {
-    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block. opportunity_driven=true (Jim 2026-12-17): the lane only publishes when a deal or call happens, so deal-event silence is not a fault. Liveness = the newest of its last bus event and its last shared context-log line (coverage.liveness_log_dirs, or $AGENT_BUS_LIVENESS_DIR). Status LIVE_NO_DEALS when liveness is within silent_days; OPPORTUNITY_QUIET (reported, never flagged, watchdog exit stays 0) when no liveness proof is readable. Optional liveness_snapshot (bus-relative json, written by bin/buscov.py snapshot-liveness on the box) is used when no log dir exists.",
+    "note": "Read by bin/busctl.py coverage and bin/bus_watchdog.py. silent_days = calendar days (business days when weekdays_only) a publisher may go without a real event before it is flagged. snooze_until (YYYY-MM-DD) mutes one agent. on_request=true: works only when asked, never flagged SILENT/NEVER. exempt=true: off the bus by design. quiet_ok explains why silence is normally fine. Admin owns this block. opportunity_driven=true (Jim 2026-12-17): the lane only publishes when a deal or call happens, so deal-event silence is not a fault. Liveness = the newest of its last bus event and its last shared context-log line (coverage.liveness_log_dirs, or $AGENT_BUS_LIVENESS_DIR). Status LIVE_NO_DEALS when liveness is within silent_days; OPPORTUNITY_QUIET (reported, never flagged, watchdog exit stays 0) when no liveness proof is readable. Optional liveness_snapshot (bus-relative json, written by bin/buscov.py snapshot-liveness on the box) is used when no log dir exists. Liveness also reads overwritten watch heartbeat JSONs from coverage.heartbeat_dirs, AGENT_BUS_HEARTBEAT_DIR, or <liveness_dir>/heartbeats.",
     "system_actors": [
       "agent-bus-hook",
       "day-ledger",
@@ -1675,7 +1687,7 @@
     }
   },
   "external_actors": {
-    "note": "External ecosystem CLI agents. Pull-only: no Grok Bot agent id, never DMed, never put in must_act, and excluded from silent-agent flags (coverage on_request). Canonical seat names stay the display names already on the bus so Claude Code and claude-code do not split owed work. Pull with busctl.py inbox --actor <slug-or-seat> --ack (acks the shown watermark). Bare ack is refused.",
+    "note": "External ecosystem CLI agents. CLI seats are pushed when the router is up, pull otherwise. They have no Grok Bot agent id, publish.py never DMs them directly or puts them in must_act, and they are excluded from silent-agent flags (coverage on_request). Canonical seat names stay the display names already on the bus so Claude Code and claude-code do not split owed work. Pull fallback: busctl.py inbox --actor <slug-or-seat> --ack (acks the shown watermark; bare ack is refused).",
     "actors": {
       "claude-code": {
         "seat": "Claude Code",

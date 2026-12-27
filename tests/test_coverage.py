@@ -117,7 +117,7 @@ class WatchdogCli(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_wd(self, now):
-        return subprocess.run([sys.executable, str(self.tmp / "bin" / "bus_watchdog.py"), "--now", now],
+        return subprocess.run([sys.executable, str(self.tmp / "bin" / "bus_watchdog.py"), "--no-systemd", "--now", now],
                               capture_output=True, text=True, env=self.env)
 
     def write(self, rows):
