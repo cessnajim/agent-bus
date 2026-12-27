@@ -5,7 +5,14 @@
   "repo_roots": {
     "cessnajim/northidaholabs": "~/Projects/northidaholabs",
     "cessnajim/canopylift-3d": "~/Projects/canopylift-3d",
-    "cessnajim/agent-bus": "~/Projects/agent-bus"
+    "cessnajim/agent-bus": "~/Projects/agent-bus",
+    "cessnajim/agent-tools": "~/Projects/agent-tools",
+    "cessnajim/naturenet-site": "~/Projects/naturenet-site",
+    "cessnajim/naturenetdatahub": "~/Projects/naturenetdatahub",
+    "cessnajim/weather-brief": "~/Projects/weather-brief",
+    "northidaholabs/pointcloudcraft": "~/Projects/pointcloudcraft",
+    "northidaholabs/laz-to-dxf-plugins": "~/Projects/laz-to-dxf-plugins",
+    "cessnajim/latah-dispatch": "~/Projects/latah-dispatch"
   },
   "topic_routes": {
     "alert.*": [

@@ -78,7 +78,15 @@ class OpportunityDriven(unittest.TestCase):
         old = os.environ.get("AGENT_BUS_LIVENESS_DIR")
         os.environ["AGENT_BUS_LIVENESS_DIR"] = str(logdir) if logdir else "/nonexistent-liveness"
         try:
-            rep = buscov.build_report(ROOT, now=now)
+            with tempfile.TemporaryDirectory() as bus_dir:
+                bus_root = Path(bus_dir)
+                (bus_root / "catalog").mkdir()
+                (bus_root / "catalog" / "topics.json").write_text(
+                    (ROOT / "catalog" / "topics.json").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                (bus_root / "events").mkdir()
+                rep = buscov.build_report(bus_root, now=now)
         finally:
             if old is None:
                 os.environ.pop("AGENT_BUS_LIVENESS_DIR", None)
