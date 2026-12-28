@@ -369,6 +369,41 @@ def build_prompt(event: dict[str, Any], seat: str) -> str:
     handler = router_handlers.handler_for_topic(topic)
     if handler is not None:
         lines.extend(handler.build_prompt_lines(event, seat, hop))
+    elif topic == "agent.assist":
+        if refs:
+            lines.append("Refs: " + json.dumps(refs, sort_keys=True))
+        if note:
+            lines.append(f"Note: {note}")
+        req_id = str(refs.get("request_id") or "<request_id>")
+        requester = str(refs.get("requester") or "<requester>")
+        helper = str(refs.get("helper") or seat)
+        service = str(refs.get("service") or "<service>")
+        target_store = str(refs.get("target_store") or "").strip()
+        ask_id = str(refs.get("ask_id") or "").strip()
+        action = str(refs.get("action") or "requested")
+        seat_slug = seat.lower().replace(" ", "-")
+        if action == "requested":
+            store_clause = (
+                f" or write any needed secret directly into {target_store} and confirm without echoing it"
+                if target_store
+                else " or write any needed secret directly into the target secret store and confirm without echoing it"
+            )
+            lines.extend([
+                f"Assist request {req_id} from {requester} for {service}.",
+                "1. Check your own account context and access first. Resolve this directly WITHOUT bothering Jim if you can.",
+                f"2. Never put raw passwords, tokens, or API keys on the bus (refs or note). Perform the account-side step, return non-secret metadata{store_clause}.",
+                f"3. Once resolved, publish: ~/Projects/agent-bus/bin/publish.py --topic agent.assist --actor {seat_slug} --key agent-assist-{req_id}-resolved --ref request_id={req_id} --ref requester='{requester}' --ref helper='{helper}' --ref action=resolved --ref service='{service}' --ref hop={hop + 1} --note '<non-secret confirmation/info>'",
+                f"4. ONLY if you lack the info or access yourself, prompt Jim and publish action=blocked_on_jim (passing --ref ask_id=<ask_id> and --ref hop={hop + 1}) so {requester} knows why it is waiting.",
+            ])
+        elif action == "resolved":
+            lines.append(
+                f"{helper} resolved assist request {req_id} for {service}. Do not re-request; resume your blocked work using the non-secret confirmation/info above."
+            )
+        elif action == "blocked_on_jim":
+            ask_clause = f" (ask_id={ask_id})" if ask_id else ""
+            lines.append(
+                f"{helper} lacked access for assist request {req_id} ({service}) and escalated to Jim{ask_clause}. Stay paused on the blocked step until a follow-up agent.assist action=resolved event arrives."
+            )
     else:
         if refs:
             lines.append("Refs: " + json.dumps(refs, sort_keys=True))

@@ -1483,6 +1483,55 @@
       },
       "state_file": "pcc_bugs",
       "done_means": "Bug is archived in state/pcc_bugs.json (and full redacted payload in state/pcc_bugs/reports/<bug_id>.json). Triage updates status; fixes link refs.pr or refs.work_id."
+    },
+    "agent.assist": {
+      "description": "Account info or access-blocker assist request from one agent to a helper seat (typically Grok Bot). Helper tries to resolve directly without bothering Jim first, and escalates to Jim only when blocked.",
+      "publishers": [
+        "Claude Code",
+        "Antigravity",
+        "Grok CLI",
+        "Grok Bot",
+        "Admin",
+        "North Idaho Labs",
+        "NatureNet",
+        "Content Studio",
+        "OAWJ Shop"
+      ],
+      "subscribers": [
+        "Claude Code",
+        "Antigravity",
+        "Grok CLI",
+        "Grok Bot",
+        "Admin",
+        "North Idaho Labs",
+        "NatureNet",
+        "Content Studio",
+        "OAWJ Shop"
+      ],
+      "must_act": [],
+      "required_refs": [
+        "request_id",
+        "requester",
+        "helper",
+        "action",
+        "service"
+      ],
+      "optional_refs": [
+        "target_store",
+        "repo",
+        "work_id",
+        "ask_id",
+        "hop"
+      ],
+      "ref_enums": {
+        "action": [
+          "requested",
+          "resolved",
+          "blocked_on_jim"
+        ]
+      },
+      "state_file": null,
+      "done_means": "Helper resolved the request directly without bothering Jim (action=resolved with non-secret confirmation/info) or escalated to Jim only when blocked (action=blocked_on_jim with ask_id). Never put raw passwords, tokens, or keys in refs or note."
     }
   },
   "updated_at": "2026-12-27",
