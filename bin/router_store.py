@@ -104,9 +104,43 @@ def _load_legacy_failed(
         return default, quarantine
 
 
+def _is_corruption_error(exc: Exception) -> bool:
+    """Return True only for real database/JSON corruption, never transient OperationalErrors."""
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return True
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    corrupt_codes = tuple(
+        c for c in (getattr(sqlite3, "SQLITE_CORRUPT", None), getattr(sqlite3, "SQLITE_NOTADB", None))
+        if c is not None
+    )
+    if code is not None and code in corrupt_codes:
+        return True
+    msg = str(exc).lower()
+    return "not a database" in msg or "malformed" in msg or "corrupt" in msg
+
+
+def _ro_uri(db_path: Path) -> str:
+    """Open cleanly-closed WAL DBs as immutable=1 so read-only opens leave no -wal/-shm sidecars."""
+    if not Path(f"{db_path}-wal").exists():
+        return f"file:{db_path}?mode=ro&immutable=1"
+    return f"file:{db_path}?mode=ro"
+
+
+def _cursor_tuple(cur: dict[str, Any] | None) -> tuple[str, int]:
+    if not isinstance(cur, dict):
+        return ("", 0)
+    try:
+        line = int(cur.get("line") or 0)
+    except (TypeError, ValueError):
+        line = 0
+    return (str(cur.get("file") or ""), line)
+
+
 def _open_conn(db_path: Path, *, create: bool = True) -> sqlite3.Connection:
     if not create:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(_ro_uri(db_path), uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -208,7 +242,10 @@ def _read_state_tx(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, 
     alerted = meta_rows.get("alerted") if isinstance(meta_rows.get("alerted"), list) else []
     evicted = int(meta_rows.get("evicted", 0))
 
-    delivered_keys = {row["fid"]: row["delivered_at"] for row in conn.execute("SELECT fid, delivered_at FROM delivered")}
+    delivered_keys = {
+        row["fid"]: row["delivered_at"]
+        for row in conn.execute("SELECT fid, delivered_at FROM delivered ORDER BY rowid")
+    }
     entries: dict[str, Any] = {}
     for row in conn.execute("SELECT fid, payload_json FROM jobs"):
         entries[row["fid"]] = json.loads(row["payload_json"])
@@ -224,7 +261,7 @@ def load_failed_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str | No
     if not db_path.is_file():
         return None, None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(_ro_uri(db_path), uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
             _, _, failed = _read_state_tx(conn)
@@ -272,10 +309,11 @@ class RouterStore:
             conn = _open_conn(self.db_path, create=not dry_run)
             try:
                 cursor, delivered, failed = _read_state_tx(conn)
-                return cursor, delivered, failed, None
             finally:
                 conn.close()
         except (sqlite3.DatabaseError, json.JSONDecodeError, ValueError) as exc:
+            if not _is_corruption_error(exc):
+                raise
             if dry_run:
                 print(
                     f"bus_router: dry-run detected corrupt router db at {self.db_path} (not quarantined): {exc}",
@@ -284,18 +322,50 @@ class RouterStore:
                 return default_cursor, default_delivered, default_failed, None
             quarantined = _quarantine_db(self.db_path, ts)
             print(f"bus_router: quarantined corrupt router db to {quarantined}: {exc}", file=sys.stderr)
-            # Recover cursor and delivered dedupe state from the last exported snapshots
-            # so a corrupt DB never replays the entire event history.
+            # Recover cursor, delivered, and failed from the last exported snapshots
+            # so a corrupt DB never replays history or drops valid retries.
             rec_cursor = _load_json(self.cursor_path, default_cursor)
             rec_delivered = _load_json(self.delivered_path, default_delivered)
             rec_delivered.setdefault("keys", {})
             rec_delivered.setdefault("recent_wakes", {})
+            rec_failed, _ = _load_legacy_failed(self.failed_path, ts, dry_run=False)
             conn = _open_conn(self.db_path, create=True)
             try:
-                _write_state_tx(conn, rec_cursor, rec_delivered, default_failed)
+                _write_state_tx(conn, rec_cursor, rec_delivered, rec_failed)
             finally:
                 conn.close()
-            return rec_cursor, rec_delivered, default_failed, quarantined
+            _atomic_write_json(self.cursor_path, rec_cursor)
+            _atomic_write_json(self.delivered_path, rec_delivered)
+            _atomic_write_json(self.failed_path, rec_failed, mode=0o600)
+            return rec_cursor, rec_delivered, rec_failed, quarantined
+
+        # Safe rollback/roll-forward reconciliation: if a rollback to legacy JSON
+        # advanced cursor.json past router.db, merge delivered.json and take the newer cursor.
+        snap_cursor = _load_json(self.cursor_path, default_cursor)
+        if _cursor_tuple(snap_cursor) > _cursor_tuple(cursor):
+            print(
+                f"bus_router: cursor.json ({snap_cursor.get('file')}:{snap_cursor.get('line')}) is ahead of "
+                f"router.db ({cursor.get('file')}:{cursor.get('line')}); reconciling snapshots into router.db",
+                file=sys.stderr,
+            )
+            cursor = snap_cursor
+            snap_delivered = _load_json(self.delivered_path, default_delivered)
+            merged_keys = dict(delivered.get("keys") or {})
+            for fid, dts in (snap_delivered.get("keys") or {}).items():
+                merged_keys.setdefault(str(fid), str(dts))
+            merged_wakes = dict(delivered.get("recent_wakes") or {})
+            for seat, wakes in (snap_delivered.get("recent_wakes") or {}).items():
+                if isinstance(wakes, list):
+                    existing = list(merged_wakes.get(seat) or [])
+                    merged_wakes[seat] = sorted(set(existing + wakes))
+            delivered = {"keys": merged_keys, "recent_wakes": merged_wakes}
+            if not dry_run:
+                conn = _open_conn(self.db_path, create=True)
+                try:
+                    _write_state_tx(conn, cursor, delivered, failed)
+                finally:
+                    conn.close()
+        return cursor, delivered, failed, None
 
     def save_state(
         self,

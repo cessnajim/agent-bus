@@ -99,6 +99,17 @@ def resolve_topic(topics: dict, topic: str):
     return None
 
 
+def _normalize_ref_value(value: Any) -> Any:
+    """Match CLI parse_kv() coercion so in-process and CLI callers emit identical types."""
+    if isinstance(value, str):
+        if value.isdigit():
+            return int(value)
+        low = value.lower()
+        if low in ("true", "false"):
+            return low == "true"
+    return value
+
+
 def publish_event(
     *,
     topic: str,
@@ -127,12 +138,16 @@ def publish_event(
 
     catalog = json.loads(catalog_path.read_text())
     topics = catalog["topics"]
+    # 2026-10-23: one spelling per agent so coverage/chase can count by actor
+    # (fte-apply vs FTE Apply, investment vs Investment split the log before).
     canon_actor = buscov.canonical_actor(actor, catalog)
     meta = resolve_topic(topics, topic)
     if meta is None:
         raise PublishError(f"unknown topic {topic!r}. known: {', '.join(sorted(topics))}", exit_code=2)
 
-    refs_clean: dict[str, Any] = dict(refs or {})
+    refs_clean: dict[str, Any] = {
+        k: _normalize_ref_value(v) for k, v in (refs or {}).items() if v is not None
+    }
     parent_hop_raw = os.environ.get("AGENT_BUS_PARENT_HOP", "").strip()
     if parent_hop_raw:
         try:
@@ -191,6 +206,8 @@ def publish_event(
     with lock_path.open("a") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
         try:
+            # Stamp ts only after the lock is held so event order matches
+            # lock acquisition order, including across a PT midnight boundary.
             now = chase.bus_now()
             event["ts"] = now.isoformat(timespec="seconds")
             day = now.date().isoformat()
@@ -203,6 +220,9 @@ def publish_event(
                 if prev.get("idempotency_key") == key and prev.get("topic") == topic:
                     return {"status": "duplicate", "path": str(path), "event": prev}
 
+            # Duplicate-submit guard: same company+source_id or job URL in ANY
+            # day file. Runs under the publish lock so two racing agents cannot
+            # both land the same application.
             if topic == "fte.submit":
                 dupes = chase.find_duplicate_submits(events_dir, refs_clean)
                 if dupes and not force:
@@ -223,11 +243,16 @@ def publish_event(
                     event["reapply"] = True
                     event["duplicate_of"] = [d.get("idempotency_key") for d in dupes]
 
+            # Fail closed on corrupt state BEFORE appending the event.
             try:
                 cur = load_state(state_path) if state_path else None
             except SystemExit as exc:
                 raise PublishError(str(exc), exit_code=1) from exc
 
+            # --delta/--ref submitted is the absolute count for the day, not +1.
+            # Floor the snapshot at today's fte.submit ledger so a second
+            # submitted=1 cannot leave state stuck at 1. Jsonl keeps the claim.
+            # Ledger counts by PT day of ts (legacy Eastern-filed events normalized on read).
             ledger = sum(1 for prev in chase.events_for_bus_day(events_dir, day) if prev.get("topic") == "fte.submit")
             if topic == "fte.submit":
                 ledger += 1
@@ -265,12 +290,17 @@ def publish_event(
                 os.fsync(f.fileno())
 
             if state_path is not None and cur is not None:
+                # ws day rollover (2026-10-21 optimize): a new PT bus day starts
+                # with short=0 so yesterday's EOD short cannot stick (hit 10/17, 10/20).
                 if state_name == "ws":
                     st = cur.setdefault("state", {})
                     if st.get("date") and st.get("date") != day:
-                        cur["state"] = {"date": day, "submitted": 0, "target": 3, "short": 0}
+                        cur["state"] = {"date": day, "submitted": 0, "target": 3, "short": 0}  # Jim 2026-10-30: 2-3 strong-fit/weekday (was 6)
                         cur["date"] = day
                         cur["submitted"] = 0
+                # topic / last_key / updated_at / last_actor = last event on this file.
+                # refs = last event only (jsonl is the audit; no bag merge across topics).
+                # Hand fields outside this merge stay until updated in the same turn as publish.
                 cur.update({
                     "topic": topic,
                     "updated_at": event["ts"],
@@ -279,11 +309,14 @@ def publish_event(
                     "refs": refs_clean,
                 })
                 cur.setdefault("state", {}).update(delta_clean)
+                # Catalant pitch clock (2026-10-23 optimize): state.submitted_at went
+                # stale on 10/20 and 10/22 when pitch publishes carried no state_delta.
                 if topic == "catalant.pitch_submitted" and "submitted_at" not in delta_clean:
                     st = cur.setdefault("state", {})
                     st["submitted_at"] = event["ts"]
                     if refs_clean.get("opportunity_id"):
                         st["last_opportunity_id"] = refs_clean["opportunity_id"]
+                # Top-level mirrors: refs first, then state_delta so delta wins on conflict.
                 for k in ("submitted", "target", "date", "holds", "submitted_on_count", "email", "band"):
                     if k in refs_clean:
                         cur[k] = refs_clean[k]
@@ -292,6 +325,7 @@ def publish_event(
                 if submitted_stored is not None:
                     cur["submitted"] = submitted_stored
                     cur.setdefault("state", {})["submitted"] = submitted_stored
+                # Parks: open/cleared rows keyed by source_id or item_id.
                 if state_name == "parks":
                     chase.apply_parks_row(cur, refs_clean, event, key, canon_actor)
                 if state_name == "pcc_bugs":
@@ -300,6 +334,8 @@ def publish_event(
                     chase.apply_owed_row(cur, refs_clean, event, key, canon_actor)
                 atomic_write_json(state_path, cur)
 
+            # fte.submit resolves any matching open park (2026-10-20 optimize:
+            # Care Access + 4MP stayed "open" after submit on 10/19).
             if topic == "fte.submit":
                 parks_path = state_dir / "parks.json"
                 try:
@@ -364,6 +400,8 @@ def publish_event(
     if result_chase_error:
         result["chase_clear_error"] = result_chase_error
 
+    # Post-publish hooks (non-duplicate only). Failures are reported but do not
+    # roll back the bus event — publish still exits 0.
     should_skip_hooks = (os.environ.get("AGENT_BUS_SKIP_HOOKS") == "1") if skip_hooks is None else bool(skip_hooks)
     if topic == "fte.submit" and not should_skip_hooks:
         result["hooks"] = {"ge_sync": run_ge_sync_hook(event, root=bus_dir)}

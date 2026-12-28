@@ -524,6 +524,22 @@ def cmd_triage(args: argparse.Namespace) -> int:
             raise SystemExit(f"unknown bug_id {args.bug_id!r} in {sp}")
         now = datetime.now(tz=timezone.utc)
         lease_expired_takeover = False
+        lease_renewed = False
+        requested_owner = (
+            (args.lease_owner or "").strip()
+            or os.environ.get("AGENT_BUS_JOB_UNIT", "").strip()
+            or f"{args.actor}:{os.getpid()}"
+        )
+        if args.renew_lease:
+            if args.status != "in_progress":
+                print("error: --renew-lease requires --status in_progress", file=sys.stderr)
+                return 2
+            if existing.get("status") != "in_progress":
+                print(
+                    f"error: bug {args.bug_id!r} is status={existing.get('status')!r}, not in_progress; cannot renew lease",
+                    file=sys.stderr,
+                )
+                return 2
         if (
             args.status == "in_progress"
             and existing.get("status") == "in_progress"
@@ -531,7 +547,10 @@ def cmd_triage(args: argparse.Namespace) -> int:
         ):
             raw_exp = existing.get("lease_expires_at")
             exp_dt = chase.parse_ts(raw_exp) if raw_exp else None
-            if exp_dt is not None and exp_dt < now:
+            existing_owner = str(existing.get("lease_owner") or "").strip()
+            if args.renew_lease and existing_owner and requested_owner == existing_owner:
+                lease_renewed = True
+            elif exp_dt is not None and exp_dt < now:
                 lease_expired_takeover = True
             else:
                 print(
@@ -544,6 +563,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         if (
             not args.force
             and not lease_expired_takeover
+            and not lease_renewed
             and existing.get("status") == args.status
             and existing.get("severity") == target_severity
             and (not args.pr or existing.get("pr") == args.pr)
@@ -576,13 +596,8 @@ def cmd_triage(args: argparse.Namespace) -> int:
             "triaged_by": args.actor,
         }
         if args.status == "in_progress":
-            lease_owner = (
-                (args.lease_owner or "").strip()
-                or os.environ.get("AGENT_BUS_JOB_UNIT", "").strip()
-                or f"{args.actor}:{os.getpid()}"
-            )
             lease_ttl = max(1, int(args.lease_ttl))
-            refs["lease_owner"] = lease_owner
+            refs["lease_owner"] = requested_owner
             refs["lease_expires_at"] = (now + timedelta(seconds=lease_ttl)).isoformat(timespec="seconds")
         for field in ("fingerprint", "app_version", "reporter_agent", "s3_key", "receipt_sha256", "report_path"):
             if existing.get(field):
@@ -600,7 +615,9 @@ def cmd_triage(args: argparse.Namespace) -> int:
             tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
         tag += f"-{secrets.token_hex(3)}"
         default_note = f"Triage by {args.actor}: {args.bug_id} -> {args.status}"
-        if lease_expired_takeover:
+        if lease_renewed:
+            default_note += f" (renewed lease for {requested_owner})"
+        elif lease_expired_takeover:
             default_note += f" (took over expired lease from {existing.get('lease_owner') or 'unknown'})"
         note = (args.note or default_note)[:400]
         res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-triage-{tag}", refs=refs, note=note)
@@ -709,6 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--note", default="")
     p_tri.add_argument("--lease-owner", default="", help="Owner identifier stored when claiming in_progress")
     p_tri.add_argument("--lease-ttl", type=int, default=1200, help="Lease TTL in seconds when claiming in_progress (default 1200)")
+    p_tri.add_argument("--renew-lease", action="store_true", help="Extend an existing in_progress lease owned by the same --lease-owner")
     p_tri.add_argument("--force", action="store_true", help="Allow overriding an existing in_progress claim")
     p_tri.set_defaults(func=cmd_triage)
 

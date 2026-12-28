@@ -1657,8 +1657,8 @@ def route_pending(
                 delivered_dirty = True
                 entry["attempts"] = int(entry.get("attempts") or 0) + 1
                 _resolve_entry(entry, "delivered")
-                _persist_state(export_delivered=True, export_failed=True)
-                failed_changed = True
+                _persist_state(export_delivered=True)
+                save_failed()
             else:
                 record_failure(
                     ev, key, seat,
@@ -1801,28 +1801,20 @@ def route_pending(
                     save_failed()
                 continue
             if guard_action == "dead_letter_stranded":
-                bug_id = guard_detail
                 if dry_run:
                     results.append(DeliveryResult(
                         seat=seat, event_key=key, adapter=adapter, status="dry_run",
-                        detail=f"would dead_letter stranded in_progress {bug_id}",
+                        detail=f"would dead_letter stranded in_progress {guard_detail}",
                     ))
                 else:
+                    stranded = ev_handler.build_stranded_details(root, ev, key, seat, guard_detail)
                     entry.update(
                         status="dead_letter",
                         next_retry_at=None,
                         updated_at=_iso(now),
-                        last_error=(
-                            f"prior attempt failed after claiming {bug_id} in_progress; "
-                            f"manual resume required (inspect worktree fix/{bug_id} and triage --force)"
-                        ),
-                        alert_key_suffix="stranded",
-                        alert_note=_redact(
-                            f"Stranded PCC bug {bug_id} (stranded_in_progress) for {seat} ({key}): "
-                            f"prior attempt failed after claiming; manual resume required. "
-                            f"See state/router/failed.json.",
-                            config,
-                        )[:400],
+                        last_error=stranded["last_error"],
+                        alert_key_suffix=stranded["alert_key_suffix"],
+                        alert_note=_redact(stranded["alert_note"], config)[:400],
                         alert_status="suppressed" if _is_alert_suppressed(seat, seat_cfg, ev) else "pending",
                     )
                     save_failed()
@@ -2155,8 +2147,13 @@ def main(argv: list[str] | None = None) -> int:
 
     root = bus_root(args.bus_root)
     if args.init:
-        pos = latest_position(root / "events")
-        router_store.RouterStore(root / "state" / "router").commit_cursor_only(pos, write_snapshot=True)
+        state_dir = root / "state" / "router"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = state_dir / "router.lock"
+        with lock_path.open("w", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            pos = latest_position(root / "events")
+            router_store.RouterStore(state_dir).commit_cursor_only(pos, write_snapshot=True)
         print(f"router cursor initialized at {pos['file']}:{pos['line']}")
         return 0
 

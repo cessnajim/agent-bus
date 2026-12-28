@@ -252,7 +252,8 @@ def test_router_handler_uses_refs_action_and_legacy_fallback(tmp_path: Path) -> 
     assert handler.is_new_bug_event(ev_legacy, "pcc-bug-pcc-2-new")
     assert handler.is_triage_event(ev_legacy, "pcc-triage-pcc-2-fixed-abc")
 
-    # Expired lease on attempts=0 allows dispatch instead of silently resolving
+    # Expired lease on attempts=0 STILL resolves as external so a rate-deferred wake
+    # never spawns a second fixer on top of an active worktree (CLI takeover only).
     root = _make_bus_root(tmp_path)
     expired_ts = (datetime.now(tz=timezone.utc) - timedelta(seconds=60)).isoformat(timespec="seconds")
     (root / "state" / "pcc_bugs.json").write_text(json.dumps({
@@ -265,7 +266,8 @@ def test_router_handler_uses_refs_action_and_legacy_fallback(tmp_path: Path) -> 
         }
     }), encoding="utf-8")
     action, detail = handler.pre_dispatch_guard(root, ev_new, "custom-key", 0)
-    assert action is None
+    assert action == "resolve"
+    assert detail == "pcc_bug_in_progress_external"
 
     # Active lease on attempts=0 still skips duplicate pickup
     active_ts = (datetime.now(tz=timezone.utc) + timedelta(seconds=600)).isoformat(timespec="seconds")
@@ -282,7 +284,7 @@ def test_router_handler_uses_refs_action_and_legacy_fallback(tmp_path: Path) -> 
     assert action == "resolve"
     assert detail == "pcc_bug_in_progress_external"
 
-    # Expired lease on attempts>0 dead-letters with lease expired message
+    # Expired lease on attempts>0 dead-letters with clean bug_id (no garbled path)
     (root / "state" / "pcc_bugs.json").write_text(json.dumps({
         "bugs": {
             "pcc-1": {
@@ -294,7 +296,17 @@ def test_router_handler_uses_refs_action_and_legacy_fallback(tmp_path: Path) -> 
     }), encoding="utf-8")
     action, detail = handler.pre_dispatch_guard(root, ev_new, "custom-key", 1)
     assert action == "dead_letter_stranded"
-    assert "lease expired" in detail
+    assert detail == "pcc-1"
+    stranded = handler.build_stranded_details(root, ev_new, "custom-key", "Antigravity", detail)
+    assert "fix/pcc-1" in stranded["last_error"]
+    assert "(lease expired)" not in stranded["last_error"].split("fix/pcc-1")[1][:20]
+    assert "lease expired" in stranded["last_error"]
+    assert "triage --force" not in stranded["last_error"]
+    assert stranded["alert_key_suffix"] == "stranded"
+
+    # Wake prompt mentions --renew-lease
+    prompt = "\n".join(handler.build_prompt_lines(ev_new, "Antigravity", 0))
+    assert "--renew-lease" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -440,3 +452,229 @@ def test_detached_cli_exports_job_unit_env(tmp_path: Path, monkeypatch: pytest.M
     )
     job_doc = json.loads(Path(meta["job_path"]).read_text(encoding="utf-8"))
     assert job_doc["extra_env"]["AGENT_BUS_JOB_UNIT"] == meta["systemd_unit"]
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regression tests (Opus Round 1 critique findings)
+# ---------------------------------------------------------------------------
+
+def test_triage_renew_lease_same_owner_and_rejects_other_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _make_bus_root(tmp_path)
+    monkeypatch.setenv("AGENT_BUS_ROOT", str(root))
+
+    assert pcc_bug_bridge.main([
+        "report", "--actor", "antigravity", "--severity", "low", "--component", "cli",
+        "--title", "Renew lease test bug", "--description", "Testing same-owner lease renewal",
+    ]) == 0
+    bug_id = json.loads(capsys.readouterr().out)["bug_id"]
+
+    assert pcc_bug_bridge.main([
+        "triage", bug_id, "--status", "in_progress", "--actor", "antigravity",
+        "--lease-owner", "owner-a", "--lease-ttl", "60",
+    ]) == 0
+    capsys.readouterr()
+    first_exp = json.loads((root / "state" / "pcc_bugs.json").read_text())["bugs"][bug_id]["lease_expires_at"]
+
+    # Same owner can renew without --force
+    assert pcc_bug_bridge.main([
+        "triage", bug_id, "--status", "in_progress", "--actor", "antigravity",
+        "--lease-owner", "owner-a", "--lease-ttl", "1800", "--renew-lease",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["publish_status"] == "published"
+    new_exp = json.loads((root / "state" / "pcc_bugs.json").read_text())["bugs"][bug_id]["lease_expires_at"]
+    assert new_exp > first_exp
+
+    # Different owner trying --renew-lease while lease active -> exit 2
+    assert pcc_bug_bridge.main([
+        "triage", bug_id, "--status", "in_progress", "--actor", "claude-code",
+        "--lease-owner", "owner-b", "--lease-ttl", "1800", "--renew-lease",
+    ]) == 2
+    capsys.readouterr()
+
+
+def test_router_store_operational_error_does_not_quarantine_db(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    store = router_store.RouterStore(state_dir)
+    store.save_state(
+        cursor={"file": "2026-12-28.jsonl", "line": 3},
+        delivered={"keys": {"k1::Antigravity": "2026-12-28T00:00:00+00:00"}, "recent_wakes": {}},
+        failed={
+            "entries": {
+                "k2::Antigravity": {
+                    "event_key": "k2",
+                    "seat": "Antigravity",
+                    "status": "retrying",
+                    "attempts": 1,
+                    "max_attempts": 4,
+                    "updated_at": "2026-12-28T00:00:00+00:00",
+                }
+            },
+            "alerted": [],
+            "evicted": 0,
+        },
+    )
+
+    with mock.patch.object(router_store, "_read_state_tx", side_effect=sqlite3.OperationalError("database is locked")):
+        with pytest.raises(sqlite3.OperationalError):
+            store.load_state(dry_run=False, now_ts=1_766_900_000.0)
+
+    assert store.db_path.is_file()
+    assert list(state_dir.glob("router.db.corrupt-*")) == []
+    _, _, failed, q = store.load_state(dry_run=True)
+    assert q is None
+    assert "k2::Antigravity" in failed["entries"]
+
+
+def test_router_store_rollback_rollforward_reconciles_ahead_cursor(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    store = router_store.RouterStore(state_dir)
+    store.save_state(
+        cursor={"file": "2026-12-28.jsonl", "line": 1},
+        delivered={"keys": {"e1::Antigravity": "2026-12-28T00:00:00+00:00"}, "recent_wakes": {}},
+        failed={"entries": {}, "alerted": [], "evicted": 0},
+    )
+
+    # Simulate rollback to main advancing JSON snapshots past router.db
+    for i in range(1, 4):
+        _write_event(root, "2026-12-28", {
+            "topic": "work.owed",
+            "actor": "admin",
+            "idempotency_key": f"e{i}",
+            "refs": {"work_id": f"w-{i}", "owner": "Antigravity"},
+        })
+    (state_dir / "cursor.json").write_text(json.dumps({"file": "2026-12-28.jsonl", "line": 3}), encoding="utf-8")
+    (state_dir / "delivered.json").write_text(json.dumps({
+        "keys": {
+            "e1::Antigravity": "2026-12-28T00:00:00+00:00",
+            "e2::Antigravity": "2026-12-28T00:01:00+00:00",
+            "e3::Antigravity": "2026-12-28T00:02:00+00:00",
+        },
+        "recent_wakes": {},
+    }), encoding="utf-8")
+
+    cfg = {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 3,
+        "seats": {"Antigravity": {"adapters": ["cli_oneshot"], "command": ["true"], "timeout": 30}},
+        "topic_routes": {},
+    }
+    calls: list = []
+    res = bus_router.route_pending(
+        root, cfg, dry_run=False, now_epoch=1_766_900_050.0,
+        run_cmd=lambda *a: (calls.append(a) or (0, "ok")),
+    )
+    assert res == []
+    assert calls == []
+    cur, deliv, _, _ = store.load_state(dry_run=True)
+    assert cur["line"] == 3
+    assert "e3::Antigravity" in deliv["keys"]
+
+
+def test_router_store_quarantine_recovers_all_snapshots_and_syncs_files(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    store = router_store.RouterStore(state_dir)
+    store.save_state(
+        cursor={"file": "2026-12-28.jsonl", "line": 7},
+        delivered={"keys": {"d1::Antigravity": "2026-12-28T00:00:00+00:00"}, "recent_wakes": {}},
+        failed={
+            "entries": {
+                "f1::Antigravity": {
+                    "event_key": "f1",
+                    "seat": "Antigravity",
+                    "status": "retrying",
+                    "attempts": 1,
+                    "max_attempts": 4,
+                    "updated_at": "2026-12-28T00:00:00+00:00",
+                }
+            },
+            "alerted": ["a1"],
+            "evicted": 2,
+        },
+    )
+    store.db_path.write_bytes(b"corrupt garbage bytes")
+    cur, deliv, failed, q = store.load_state(dry_run=False, now_ts=1_766_900_100.0)
+    assert q is not None and q.name.startswith("router.db.corrupt-")
+    assert cur == {"file": "2026-12-28.jsonl", "line": 7}
+    assert "d1::Antigravity" in deliv["keys"]
+    assert "f1::Antigravity" in failed["entries"]
+    assert failed["alerted"] == ["a1"]
+    assert failed["evicted"] == 2
+    assert json.loads((state_dir / "failed.json").read_text())["entries"].keys() == failed["entries"].keys()
+
+
+def test_router_store_dry_run_clean_wal_creates_no_sidecars(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    store = router_store.RouterStore(state_dir)
+    store.save_state(
+        cursor={"file": "2026-12-28.jsonl", "line": 1},
+        delivered={"keys": {}, "recent_wakes": {}},
+        failed={"entries": {}, "alerted": [], "evicted": 0},
+    )
+    # Remove any leftover -wal/-shm after clean close
+    for suffix in ("-wal", "-shm"):
+        p = Path(f"{store.db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+
+    store.load_state(dry_run=True)
+    assert not Path(f"{store.db_path}-wal").exists()
+    assert not Path(f"{store.db_path}-shm").exists()
+
+
+def test_publish_event_normalizes_refs_like_cli(tmp_path: Path) -> None:
+    root = _make_bus_root(tmp_path)
+    res = publish.publish_event(
+        topic="pcc.bug_reported",
+        actor="pcc-bug-bridge",
+        key="norm-1",
+        refs={
+            "bug_id": "pcc-norm-1",
+            "severity": "low",
+            "component": "cli",
+            "title": "Ref norm parity",
+            "status": "new",
+            "source": "internal_agent",
+            "occurrences": "3",
+            "hop": "2",
+            "github_issue": None,
+        },
+        root=root,
+        skip_hooks=True,
+    )
+    ev_refs = res["event"]["refs"]
+    assert ev_refs["occurrences"] == 3
+    assert ev_refs["hop"] == 2
+    assert "github_issue" not in ev_refs
+
+
+def test_router_store_corrupt_legacy_failed_json_migrates_cleanly(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    state_dir.mkdir(parents=True)
+    (state_dir / "cursor.json").write_text(json.dumps({"file": "2026-12-28.jsonl", "line": 4}), encoding="utf-8")
+    (state_dir / "delivered.json").write_text(json.dumps({"keys": {"x::Antigravity": "t"}, "recent_wakes": {}}), encoding="utf-8")
+    (state_dir / "failed.json").write_text("{broken json", encoding="utf-8")
+
+    store = router_store.RouterStore(state_dir)
+    cur, deliv, failed, q = store.load_state(dry_run=False, now_ts=1_766_900_200.0)
+    assert q is not None and q.name.startswith("failed.json.corrupt-")
+    assert cur == {"file": "2026-12-28.jsonl", "line": 4}
+    assert "x::Antigravity" in deliv["keys"]
+    assert failed == {"entries": {}, "alerted": [], "evicted": 0}
+    assert store.db_path.is_file()
