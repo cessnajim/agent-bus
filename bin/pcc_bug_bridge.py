@@ -18,12 +18,13 @@ import re
 import secrets
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chase  # noqa: E402
+import publish  # noqa: E402
 
 SCHEMA_VERSION = "pcc.bug_report.v1"
 DEFAULT_BUCKET = "nil-corridor-396608804448"
@@ -169,29 +170,18 @@ def _publish_event(
     refs: dict[str, Any],
     note: str = "",
 ) -> dict[str, Any]:
-    cmd = [
-        sys.executable,
-        str(root / "bin" / "publish.py"),
-        "--topic",
-        "pcc.bug_reported",
-        "--actor",
-        actor,
-        "--key",
-        key,
-    ]
-    for k, v in refs.items():
-        if v is None or v == "":
-            continue
-        cmd.append(f"--ref={k}={v}")
-    if note:
-        cmd.append(f"--note={note[:400]}")
-    env = dict(os.environ, AGENT_BUS_ROOT=str(root))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"publish.py failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}"
+    clean_refs = {k: v for k, v in refs.items() if v is not None and v != ""}
+    try:
+        return publish.publish_event(
+            topic="pcc.bug_reported",
+            actor=actor,
+            key=key,
+            refs=clean_refs,
+            note=note[:400] if note else "",
+            root=root,
         )
-    return json.loads(proc.stdout)
+    except publish.PublishError as exc:
+        raise RuntimeError(f"publish.py failed ({exc.exit_code}): {str(exc)[:400]}") from exc
 
 
 def sync_from_reader(
@@ -264,13 +254,20 @@ def sync_from_reader(
 
         prev_row = existing_bugs.get(bug_id) if (not is_new and isinstance(existing_bugs.get(bug_id), dict)) else {}
         prev_status = str(prev_row.get("status") or "")
-        if not is_new and prev_status == "fixed":
+        if is_new:
+            action = "reported"
+            status = str(entry.get("status") or "new")
+            severity = str(entry.get("severity") or "medium")
+        elif prev_status == "fixed":
+            action = "reopened"
             status = "new"
             severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
-        elif not is_new and prev_status in ("wontfix", "duplicate", "in_progress", "triaged"):
+        elif prev_status in ("wontfix", "duplicate", "in_progress", "triaged"):
+            action = "bumped"
             status = prev_status
             severity = str(prev_row.get("severity") or entry.get("severity") or "medium")
         else:
+            action = "bumped"
             status = str(entry.get("status") or "new")
             severity = str(entry.get("severity") or "medium")
         gh_issue = prev_row.get("github_issue") or entry.get("github_issue")
@@ -282,6 +279,7 @@ def sync_from_reader(
             "title": str(entry.get("title") or "")[:140],
             "status": status,
             "source": source,
+            "action": action,
             "occurrences": occ,
         }
         for opt in ("fingerprint", "app_version", "reporter_agent", "receipt_sha256"):
@@ -399,6 +397,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             next_occ = int(existing_row.get("occurrences") or 1) + 1
             prev_status = str(existing_row.get("status") or "new")
             bump_status = "new" if prev_status == "fixed" else prev_status
+            bump_action = "reopened" if prev_status == "fixed" else "bumped"
             bump_refs: dict[str, Any] = {
                 "bug_id": existing_id,
                 "severity": str(existing_row.get("severity") or args.severity),
@@ -406,6 +405,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 "title": str(existing_row.get("title") or title_clean),
                 "status": bump_status,
                 "source": "internal_agent",
+                "action": bump_action,
                 "occurrences": next_occ,
             }
             for field in (
@@ -479,6 +479,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             "title": title_clean,
             "status": "new",
             "source": "internal_agent",
+            "action": "reported",
             "fingerprint": fingerprint,
             "app_version": args.app_version,
             "reporter_agent": args.actor,
@@ -521,20 +522,28 @@ def cmd_triage(args: argparse.Namespace) -> int:
         existing = bugs.get(args.bug_id)
         if not isinstance(existing, dict):
             raise SystemExit(f"unknown bug_id {args.bug_id!r} in {sp}")
+        now = datetime.now(tz=timezone.utc)
+        lease_expired_takeover = False
         if (
             args.status == "in_progress"
             and existing.get("status") == "in_progress"
             and not args.force
         ):
-            print(
-                f"error: bug {args.bug_id!r} is already claimed (status=in_progress); pass --force to override",
-                file=sys.stderr,
-            )
-            return 2
+            raw_exp = existing.get("lease_expires_at")
+            exp_dt = chase.parse_ts(raw_exp) if raw_exp else None
+            if exp_dt is not None and exp_dt < now:
+                lease_expired_takeover = True
+            else:
+                print(
+                    f"error: bug {args.bug_id!r} is already claimed (status=in_progress); pass --force to override",
+                    file=sys.stderr,
+                )
+                return 2
 
         target_severity = args.severity or str(existing.get("severity") or "medium")
         if (
             not args.force
+            and not lease_expired_takeover
             and existing.get("status") == args.status
             and existing.get("severity") == target_severity
             and (not args.pr or existing.get("pr") == args.pr)
@@ -562,9 +571,19 @@ def cmd_triage(args: argparse.Namespace) -> int:
             "title": str(existing.get("title") or ""),
             "status": args.status,
             "source": str(existing.get("source") or "external_cli"),
+            "action": "triage_update",
             "occurrences": int(existing.get("occurrences") or 1),
             "triaged_by": args.actor,
         }
+        if args.status == "in_progress":
+            lease_owner = (
+                (args.lease_owner or "").strip()
+                or os.environ.get("AGENT_BUS_JOB_UNIT", "").strip()
+                or f"{args.actor}:{os.getpid()}"
+            )
+            lease_ttl = max(1, int(args.lease_ttl))
+            refs["lease_owner"] = lease_owner
+            refs["lease_expires_at"] = (now + timedelta(seconds=lease_ttl)).isoformat(timespec="seconds")
         for field in ("fingerprint", "app_version", "reporter_agent", "s3_key", "receipt_sha256", "report_path"):
             if existing.get(field):
                 refs[field] = existing[field]
@@ -575,12 +594,15 @@ def cmd_triage(args: argparse.Namespace) -> int:
         if args.work_id:
             refs["work_id"] = args.work_id
 
-        # Use pcc-triage- prefix so `triage <id> --status new` never matches auto-fix `pcc-bug-pcc-*-new`.
+        # Use pcc-triage- prefix so legacy consumers also distinguish triage updates.
         tag = f"{args.bug_id}-{args.status}"
         if args.pr:
             tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
         tag += f"-{secrets.token_hex(3)}"
-        note = (args.note or f"Triage by {args.actor}: {args.bug_id} -> {args.status}")[:400]
+        default_note = f"Triage by {args.actor}: {args.bug_id} -> {args.status}"
+        if lease_expired_takeover:
+            default_note += f" (took over expired lease from {existing.get('lease_owner') or 'unknown'})"
+        note = (args.note or default_note)[:400]
         res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-triage-{tag}", refs=refs, note=note)
     if res.get("status") != "published":
         print(
@@ -685,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--github-issue", default="")
     p_tri.add_argument("--work-id", default="")
     p_tri.add_argument("--note", default="")
+    p_tri.add_argument("--lease-owner", default="", help="Owner identifier stored when claiming in_progress")
+    p_tri.add_argument("--lease-ttl", type=int, default=1200, help="Lease TTL in seconds when claiming in_progress (default 1200)")
     p_tri.add_argument("--force", action="store_true", help="Allow overriding an existing in_progress claim")
     p_tri.set_defaults(func=cmd_triage)
 

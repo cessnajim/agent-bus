@@ -90,8 +90,9 @@ class BusRouterTests(unittest.TestCase):
         again = bus_router.route_pending(self.root, self.config, dry_run=False, now_epoch=1005.0, http_post=fake_post)
         self.assertEqual(again, [])
 
-        # Even if cursor is reset, delivered.json deduplicates (k-1, Grok Bot)
-        (self.root / "state" / "router" / "cursor.json").unlink()
+        # Even if cursor is reset, router store deduplicates (k-1, Grok Bot)
+        import router_store
+        router_store.RouterStore(self.root / "state" / "router").commit_cursor_only({"file": "", "line": 0})
         replay = bus_router.route_pending(self.root, self.config, dry_run=False, now_epoch=1010.0, http_post=fake_post)
         self.assertEqual([r.status for r in replay], ["skipped_dupe"])
         self.assertEqual(len(calls), 1)

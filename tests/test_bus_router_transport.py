@@ -268,7 +268,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(br._epoch(e["next_retry_at"]), 1180)
 
         # Replaying the same event must not create a parallel delivery.
-        (self.root / "state/router/cursor.json").unlink()
+        import router_store
+        router_store.RouterStore(self.root / "state/router").commit_cursor_only({"file": "", "line": 0})
         self.assertEqual(self.run_router(now=1061)[0].status, "skipped_dupe")
 
         self.cli_rc = 0

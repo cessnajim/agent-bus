@@ -36,6 +36,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_router  # noqa: E402
 import chase  # noqa: E402
+import router_store  # noqa: E402
 
 DEFAULT_CONFIG = Path.home() / ".config" / "agent-bus" / "router.json"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "agent-bus" / "router.env"
@@ -247,7 +248,11 @@ def check_health(
     dead_letter_max_age_hours: float = DEFAULT_DEAD_LETTER_MAX_AGE_HOURS,
 ) -> dict[str, Any]:
     config, cfg_err = _load_json(config_path) if config_path else (None, None)
-    failed_data, failed_err = _load_json(failed_path)
+    sibling_db = failed_path.parent / router_store.DB_FILENAME
+    if sibling_db.is_file():
+        failed_data, failed_err = router_store.load_failed_snapshot(sibling_db)
+    else:
+        failed_data, failed_err = _load_json(failed_path)
 
     errors: list[str] = []
     if failed_err:
