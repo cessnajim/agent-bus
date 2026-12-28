@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -417,10 +418,11 @@ class DeliveryResult:
     seat: str
     event_key: str
     adapter: str
-    status: str  # dry_run | delivered | skipped_dupe | skipped_rate | skipped_hop | error
+    status: str  # dry_run | delivered | in_flight | skipped_dupe | skipped_rate | skipped_hop | error
     detail: str = ""
     adapter_trace: list[dict[str, Any]] = field(default_factory=list)
     uncertain: bool = False
+    detached_meta: dict[str, Any] | None = None
 
 
 def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> tuple[int, str]:
@@ -527,15 +529,26 @@ def _default_run_cmd(
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-            return 124, f"command timed out after {timeout}s"
+                pass
+            # Always SIGKILL the whole process group so grandchildren (e.g. cargo/rustc)
+            # cannot survive even when the group leader exited promptly on SIGTERM.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            s_out = _read_tail_text(out_fh, 2000).strip()
+            s_err = _read_tail_text(err_fh, 2000).strip()
+            if s_out and s_err:
+                tail = f": {s_out[-250:]}\n{s_err[-350:]}"
+            elif s_out or s_err:
+                tail = f": {(s_out or s_err)[-600:]}"
+            else:
+                tail = ""
+            return 124, f"command timed out after {timeout}s{tail}"
         stdout_tail = _read_tail_text(out_fh, 2000).strip()
         stderr_tail = _read_tail_text(err_fh, 2000).strip()
         if rc == 0:
@@ -547,6 +560,154 @@ def _default_run_cmd(
         return rc, out
 
 
+def _detached_worker_alive(meta: dict[str, Any] | None) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    unit = str(meta.get("systemd_unit") or "").strip()
+    if unit:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", unit],
+                capture_output=True,
+                timeout=5,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    pid = meta.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    return False
+
+
+def _launch_detached_cli(
+    root: Path,
+    fid: str,
+    cmd: list[str],
+    cwd: str | None,
+    stdin_text: str | None,
+    timeout: int,
+    extra_env: dict[str, str],
+    seat_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    job_id = hashlib.sha256(f"{fid}:{time.time_ns()}:{secrets.token_hex(4)}".encode("utf-8")).hexdigest()[:16]
+    runs_dir = root / "state" / "router" / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    job_path = runs_dir / f"{job_id}.job.json"
+    result_path = runs_dir / f"{job_id}.result.json"
+    log_path = runs_dir / f"{job_id}.log"
+    job_doc: dict[str, Any] = {
+        "job_id": job_id,
+        "cmd": cmd,
+        "cwd": cwd,
+        "stdin_text": stdin_text,
+        "timeout": int(timeout),
+        "extra_env": extra_env,
+        "uncertain_exit_codes": seat_cfg.get("uncertain_exit_codes"),
+        "uncertain_markers": seat_cfg.get("uncertain_markers"),
+        "log_path": str(log_path),
+        "result_path": str(result_path),
+    }
+    _atomic_write_json(job_path, job_doc)
+    job_path.chmod(0o600)
+
+    mode = str(seat_cfg.get("detach_mode") or "auto").strip().lower()
+    use_systemd = (
+        mode == "systemd_run"
+        or (mode == "auto" and bool(os.environ.get("INVOCATION_ID")) and bool(shutil.which("systemd-run")))
+    )
+    worker_cmd = [sys.executable, str(Path(__file__).resolve()), "--run-detached", "--job-file", str(job_path)]
+    if use_systemd:
+        unit_name = f"agent-bus-job-{job_id}"
+        subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                f"--unit={unit_name}",
+                "--collect",
+                "--no-block",
+                "--property=KillMode=control-group",
+                "--",
+                *worker_cmd,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return {
+            "job_id": job_id,
+            "job_path": str(job_path),
+            "result_path": str(result_path),
+            "log_path": str(log_path),
+            "systemd_unit": unit_name,
+            "pid": None,
+        }
+
+    proc = subprocess.Popen(
+        worker_cmd,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    return {
+        "job_id": job_id,
+        "job_path": str(job_path),
+        "result_path": str(result_path),
+        "log_path": str(log_path),
+        "systemd_unit": None,
+        "pid": proc.pid,
+    }
+
+
+def run_detached_job(job_path: Path) -> int:
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    cmd = [str(a) for a in job["cmd"]]
+    cwd = job.get("cwd")
+    stdin_text = job.get("stdin_text")
+    timeout = int(job.get("timeout", 120))
+    extra_env = job.get("extra_env") if isinstance(job.get("extra_env"), dict) else None
+    seat_cfg = {
+        "uncertain_exit_codes": job.get("uncertain_exit_codes"),
+        "uncertain_markers": job.get("uncertain_markers"),
+    }
+    rc, out = _default_run_cmd(cmd, cwd, stdin_text, timeout, extra_env=extra_env)
+    log_path = Path(job["log_path"])
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(out + ("\n" if out and not out.endswith("\n") else ""), encoding="utf-8")
+    try:
+        log_path.chmod(0o600)
+    except OSError:
+        pass
+    result_path = Path(job["result_path"])
+    _atomic_write_json(
+        result_path,
+        {
+            "rc": rc,
+            "out": out,
+            "uncertain": _cli_result_is_uncertain(rc, out, seat_cfg),
+            "finished_at": _iso(time.time()),
+        },
+    )
+    try:
+        result_path.chmod(0o600)
+    except OSError:
+        pass
+    try:
+        job_path.unlink()
+    except OSError:
+        pass
+    return 0
+
+
 def _deliver_one(
     event: dict[str, Any],
     seat: str,
@@ -556,6 +717,7 @@ def _deliver_one(
     dry_run: bool,
     http_post: Callable[[str, dict[str, str], dict[str, Any], int], tuple[int, str]] = _default_http_post,
     run_cmd: Callable[[list[str], str | None, str | None, int], tuple[int, str]] = _default_run_cmd,
+    state_root: Path | None = None,
 ) -> DeliveryResult:
     key = str(event.get("idempotency_key", ""))
     adapter = str(seat_cfg.get("adapter", "")).strip()
@@ -654,6 +816,26 @@ def _deliver_one(
             parent_hop = int(refs.get("hop", 0))
         except (TypeError, ValueError):
             parent_hop = 0
+        if seat_cfg.get("detach") and run_cmd is _default_run_cmd:
+            target_root = state_root if state_root is not None else bus_root()
+            meta = _launch_detached_cli(
+                target_root,
+                f"{key}::{seat}",
+                cmd,
+                cwd,
+                stdin_text,
+                int(seat_cfg.get("timeout", 120)),
+                {"AGENT_BUS_PARENT_HOP": str(parent_hop)},
+                seat_cfg,
+            )
+            return DeliveryResult(
+                seat=seat,
+                event_key=key,
+                adapter=adapter,
+                status="in_flight",
+                detail=f"detached job {meta['job_id']} (log: {meta['log_path']})",
+                detached_meta=meta,
+            )
         if run_cmd is _default_run_cmd:
             rc, out = _default_run_cmd(
                 cmd, cwd, stdin_text, int(seat_cfg.get("timeout", 120)),
@@ -925,6 +1107,7 @@ def deliver_to_seat(
     dry_run: bool,
     http_post: Callable[[str, dict[str, str], dict[str, Any], int], tuple[int, str]] = _default_http_post,
     run_cmd: Callable[[list[str], str | None, str | None, int], tuple[int, str]] = _default_run_cmd,
+    state_root: Path | None = None,
 ) -> DeliveryResult:
     key = str(event.get("idempotency_key", ""))
     effective = _effective_config(seat_cfg, config)
@@ -946,7 +1129,7 @@ def deliver_to_seat(
                 if effective["relay_via"] not in (config.get("seats") or {}):
                     raise ValueError("relay seat is not configured")
             res = _deliver_one(event, seat, cfg, config=config, dry_run=False,
-                               http_post=http_post, run_cmd=run_cmd)
+                               http_post=http_post, run_cmd=run_cmd, state_root=state_root)
         except Exception as exc:
             res = DeliveryResult(seat=seat, event_key=key, adapter=name, status="error",
                                  detail=f"{type(exc).__name__}: {exc}")
@@ -954,7 +1137,7 @@ def deliver_to_seat(
         status = "failed" if res.status == "error" else res.status
         trace.append({"adapter": name, "status": status, "detail": res.detail[:400]})
         res.adapter_trace = list(trace)
-        if res.status == "delivered":
+        if res.status in ("delivered", "in_flight"):
             return res
         last = res
         if res.uncertain:
@@ -1212,7 +1395,7 @@ def route_pending(
             bug_status = str(bug_row.get("status") or "") if isinstance(bug_row, dict) else ""
             if bug_status in ("fixed", "wontfix", "duplicate"):
                 return "resolve", f"pcc_bug_{bug_status}"
-            if bug_status == "triaged" and attempts > 0:
+            if bug_status == "triaged":
                 return "resolve", "pcc_bug_triaged_blocked"
             if bug_status == "in_progress":
                 if attempts == 0:
@@ -1251,6 +1434,13 @@ def route_pending(
                         f" [bug is in_progress — likely stranded mid-fix; inspect worktree "
                         f"fix/{bug_id} and resume or triage --force]"
                     )
+            prev_alert = previous.get("alert_status") if previous else None
+            if previous and previous.get("status") == "in_flight" and prev_alert == "suppressed":
+                next_alert = "suppressed" if suppressed else "pending"
+            elif previous and prev_alert not in (None, "rate_deferred"):
+                next_alert = prev_alert
+            else:
+                next_alert = "suppressed" if suppressed else "pending"
             delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
             entries[fid] = {
                 "event_key": key,
@@ -1265,11 +1455,7 @@ def route_pending(
                 "status": "dead_letter" if dead else "retrying",
                 "first_failed_at": previous.get("first_failed_at") if previous else _iso(now),
                 "updated_at": _iso(now),
-                "alert_status": (
-                    previous.get("alert_status")
-                    if previous and previous.get("alert_status") not in (None, "rate_deferred")
-                    else ("suppressed" if suppressed else "pending")
-                ),
+                "alert_status": next_alert,
             }
             save_failed()
             entry = entries[fid]
@@ -1277,6 +1463,45 @@ def route_pending(
                   f"status={entry['status']} next_retry_at={entry['next_retry_at']} error={entry['last_error']}",
                   file=sys.stderr)
             emit_alert(fid)
+
+        def record_in_flight(ev, key, seat, seat_cfg, res, wakes):
+            fid = f"{key}::{seat}"
+            previous = entries.get(fid)
+            clean = {k: v for k, v in ev.items() if not k.startswith("_")}
+            refs = clean.get("refs") or {}
+            summary = {
+                "topic": clean.get("topic"),
+                "actor": clean.get("actor"),
+                "idempotency_key": key,
+                "ts": clean.get("ts"),
+                "work_id": refs.get("work_id"),
+                "owner": refs.get("owner"),
+                "note": _redact(clean.get("note", ""), config)[:400],
+            }
+            timeout_s = int(seat_cfg.get("timeout", 120)) if isinstance(seat_cfg, dict) else 120
+            prev_alert = previous.get("alert_status") if previous else None
+            entries[fid] = {
+                "event_key": key,
+                "seat": seat,
+                "attempts": int(previous.get("attempts", 0)) if previous else 0,
+                "max_attempts": int(previous.get("max_attempts", max_attempts)) if previous else max_attempts,
+                "next_retry_at": None,
+                "last_error": "",
+                "adapter_trace": res.adapter_trace,
+                "event": summary,
+                "delivery_event": clean,
+                "status": "in_flight",
+                "detached": res.detached_meta,
+                "started_at": _iso(now),
+                "deadline_at": _iso(now + timeout_s + 60),
+                "first_failed_at": previous.get("first_failed_at") if previous else _iso(now),
+                "updated_at": _iso(now),
+                "alert_status": prev_alert if prev_alert == "sent" else "suppressed",
+            }
+            wakes.append(now)
+            recent_wakes[seat] = wakes
+            _atomic_write_json(delivered_path, delivered)
+            save_failed()
 
         def mark_delivered(fid, seat, wakes):
             delivered_keys[fid] = _iso(now)
@@ -1298,6 +1523,83 @@ def route_pending(
             ev = dict(entry.get("delivery_event") or entry.get("event") or {})
             seat_cfg = seats_cfg.get(seat)
             adapter = adapter_chain(seat_cfg)[0][0] if seat_cfg else ""
+            if entry.get("status") == "in_flight":
+                det = entry.get("detached") if isinstance(entry.get("detached"), dict) else {}
+                res_file = Path(str(det["result_path"])) if det.get("result_path") else None
+                if res_file is not None and res_file.is_file():
+                    if dry_run:
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                            detail="would reconcile completed in_flight detached job",
+                        ))
+                        continue
+                    try:
+                        doc = json.loads(res_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        record_failure(
+                            ev, key, seat,
+                            DeliveryResult(
+                                seat=seat, event_key=key, adapter=adapter, status="error",
+                                detail=f"invalid detached result file: {exc}", uncertain=True,
+                                adapter_trace=list(entry.get("adapter_trace") or []),
+                            ),
+                        )
+                        continue
+                    rc = int(doc.get("rc", 1))
+                    out = str(doc.get("out") or "")
+                    if rc == 0:
+                        delivered_keys[fid] = _iso(now)
+                        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                        _resolve_entry(entry, "delivered")
+                        save_failed()
+                    else:
+                        record_failure(
+                            ev, key, seat,
+                            DeliveryResult(
+                                seat=seat, event_key=key, adapter=adapter, status="error",
+                                detail=f"exit {rc}: {out}", uncertain=bool(doc.get("uncertain")),
+                                adapter_trace=list(entry.get("adapter_trace") or []),
+                            ),
+                        )
+                    continue
+                if _is_pcc_new_bug_event(ev, key):
+                    bug_id = str((ev.get("refs") or {}).get("bug_id") or key[len("pcc-bug-"):-len("-new")])
+                    bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+                    bug_status = str(bug_row.get("status") or "") if isinstance(bug_row, dict) else ""
+                    if bug_status in ("fixed", "wontfix", "duplicate"):
+                        resolution = f"pcc_bug_{bug_status}_while_in_flight"
+                        if dry_run:
+                            results.append(DeliveryResult(
+                                seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                                detail=f"would reconcile in_flight ({resolution})",
+                            ))
+                        else:
+                            _resolve_entry(entry, resolution)
+                            save_failed()
+                        continue
+                if now > _epoch(entry.get("deadline_at")) and not _detached_worker_alive(det):
+                    if dry_run:
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                            detail="would dead_letter vanished in_flight detached job",
+                        ))
+                    else:
+                        record_failure(
+                            ev, key, seat,
+                            DeliveryResult(
+                                seat=seat, event_key=key, adapter=adapter, status="error",
+                                detail="detached worker exited without writing result before deadline",
+                                uncertain=True,
+                                adapter_trace=list(entry.get("adapter_trace") or []),
+                            ),
+                        )
+                    continue
+                if dry_run:
+                    results.append(DeliveryResult(
+                        seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                        detail="in_flight detached job still running",
+                    ))
+                continue
             if entry.get("status") == "dead_letter":
                 if _is_pcc_new_bug_event(ev, key):
                     bug_id = str((ev.get("refs") or {}).get("bug_id") or key[len("pcc-bug-"):-len("-new")])
@@ -1381,7 +1683,7 @@ def route_pending(
                 continue
             attempted.add(fid)
             res = deliver_to_seat(ev, seat, seat_cfg, config=config, dry_run=dry_run,
-                                  http_post=http_post, run_cmd=run_cmd)
+                                  http_post=http_post, run_cmd=run_cmd, state_root=root)
             if now_epoch is None:
                 now = time.time()
             results.append(res)
@@ -1395,6 +1697,8 @@ def route_pending(
                              updated_at=_iso(now), adapter_trace=res.adapter_trace, resolution="delivered")
                 entry.pop("delivery_event", None)
                 save_failed()
+            elif res.status == "in_flight":
+                record_in_flight(ev, key, seat, seat_cfg, res, wakes)
             else:
                 record_failure(ev, key, seat, res)
 
@@ -1477,12 +1781,14 @@ def route_pending(
                     continue
 
                 res = deliver_to_seat(ev, seat, seats_cfg[seat], config=config, dry_run=dry_run,
-                                      http_post=http_post, run_cmd=run_cmd)
+                                      http_post=http_post, run_cmd=run_cmd, state_root=root)
                 if now_epoch is None:
                     now = time.time()
                 results.append(res)
                 if not dry_run and res.status == "delivered":
                     mark_delivered(dedupe_id, seat, wakes)
+                elif not dry_run and res.status == "in_flight":
+                    record_in_flight(ev, key, seat, seats_cfg[seat], res, wakes)
                 elif not dry_run and res.status != "dry_run":
                     record_failure(ev, key, seat, res)
 
@@ -1577,6 +1883,20 @@ def lint_config_detailed(
                     um = ad_cfg.get("uncertain_markers")
                     if not isinstance(um, list) or not all(isinstance(x, str) and x.strip() for x in um):
                         errors.append(f"seat {seat!r} ({ad_name}): uncertain_markers must be a list of non-empty strings")
+                if "detach" in ad_cfg and not isinstance(ad_cfg.get("detach"), bool):
+                    errors.append(f"seat {seat!r} ({ad_name}): detach must be a bool")
+                if "detach_mode" in ad_cfg and ad_cfg.get("detach_mode") not in ("auto", "systemd_run", "popen"):
+                    errors.append(f"seat {seat!r} ({ad_name}): detach_mode must be auto, systemd_run, or popen")
+                cmd_list = ad_cfg.get("command")
+                if (
+                    isinstance(cmd_list, list)
+                    and any("--print-timeout" in str(a) for a in cmd_list)
+                    and "uncertain_exit_codes" not in ad_cfg
+                    and "uncertain_markers" not in ad_cfg
+                ):
+                    warnings.append(
+                        f"seat {seat!r} ({ad_name}): command uses --print-timeout without uncertain_exit_codes or uncertain_markers"
+                    )
     return errors, warnings
 
 
@@ -1596,7 +1916,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-config", action="store_true", help="Lint router.json structure (fatal) and env/hygiene (warnings), then exit")
     ap.add_argument("--strict-config", action="store_true", help="With --check-config, treat env/hygiene warnings as fatal")
     ap.add_argument("--env-file", help="Optional dotenv file to load before --check-config")
+    ap.add_argument("--run-detached", action="store_true", help="Internal worker mode: run a single detached CLI job file")
+    ap.add_argument("--job-file", help="Path to detached job JSON file (with --run-detached)")
     args = ap.parse_args(argv)
+
+    if args.run_detached:
+        if not args.job_file:
+            print("bus_router: --run-detached requires --job-file", file=sys.stderr)
+            return 2
+        return run_detached_job(Path(args.job_file))
 
     root = bus_root(args.bus_root)
     if args.init:
