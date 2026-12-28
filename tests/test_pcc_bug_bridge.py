@@ -726,6 +726,8 @@ def _pcc_route_config(seat: str = "Antigravity") -> dict:
                 "adapter": "cli_oneshot",
                 "command": ["agy", "-p", "{prompt}", "--print-timeout", "150s"],
                 "timeout": 180,
+                "uncertain_exit_codes": [3],
+                "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
             }
         },
         "retry": {
@@ -892,6 +894,10 @@ def test_bus_router_retry_never_resolves_stranded_in_progress_pcc_bug(tmp_path: 
     assert entry["status"] == "dead_letter"
     assert entry["next_retry_at"] is None
     assert "in_progress" in entry["last_error"]
+    assert len(alerts) == 1
+    assert alerts[0]["refs"]["status"] == "dead_letter"
+    assert bug_id in alerts[0]["note"]
+    assert "stranded_in_progress" in alerts[0]["note"]
 
 
 def test_bus_router_rate_deferred_pcc_bug_skips_wake_when_closed_or_claimed(tmp_path: Path) -> None:
@@ -1114,3 +1120,300 @@ def test_cmd_report_does_not_dedup_internal_report_into_external_bug(tmp_path: P
     assert ev["refs"]["source"] == "internal_agent"
     catalog = json.loads((REPO / "catalog" / "topics.json").read_text())
     assert bus_router.resolve_targets(ev, _pcc_route_config("Antigravity"), catalog=catalog) == ["Antigravity"]
+
+
+def test_bus_router_other_seat_network_timeout_remains_retryable(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    day_file = root / "events" / "2026-12-28.jsonl"
+    ev = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "work-net-timeout-1",
+        "ts": "2026-12-28T00:00:00-08:00",
+        "refs": {"work_id": "work-net-timeout-1", "owner": "Claude Code"},
+        "note": "Check transient network error retry",
+    }
+    day_file.write_text(json.dumps(ev) + "\n")
+    cfg = {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 3,
+        "seats": {
+            "Claude Code": {
+                "adapter": "cli_oneshot",
+                "command": ["claude", "-p", "{prompt}"],
+                "timeout": 180,
+            }
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    alerts: list[dict] = []
+    bus_router.route_pending(
+        root,
+        cfg,
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: (1, "Connection timed out"),
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry = failed["entries"]["work-net-timeout-1::Claude Code"]
+    assert entry["status"] == "retrying"
+    assert entry["next_retry_at"] is not None
+
+
+def test_default_run_cmd_captures_stderr_timeout_markers_with_partial_stdout_and_kills_pg() -> None:
+    import time
+    import bus_router  # noqa: E402
+
+    script = (
+        "import sys; "
+        "sys.stdout.write('partial ' * 80); sys.stdout.flush(); "
+        "sys.stderr.write('AGY_ERROR: {\"status\":\"DEADLINE_EXCEEDED\",\"reason\":\"print_timeout\"}\\n'); "
+        "sys.exit(3)"
+    )
+    seat_cfg = {
+        "adapter": "cli_oneshot",
+        "command": [sys.executable, "-c", script],
+        "timeout": 5,
+        "uncertain_exit_codes": [3],
+        "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
+    }
+    ev = {"topic": "pcc.bug_reported", "actor": "pcc-bug-bridge", "idempotency_key": "pcc-bug-pcc-1-new", "refs": {}}
+    res = bus_router.deliver_to_seat(ev, "Antigravity", seat_cfg, config={}, dry_run=False)
+    assert res.status == "error"
+    assert res.uncertain is True
+    assert "DEADLINE_EXCEEDED" in res.detail
+
+    # Child spawning a background sleep grandchild must return 124 promptly without hanging pipes.
+    pg_script = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)"
+    t0 = time.monotonic()
+    rc, out = bus_router._default_run_cmd([sys.executable, "-c", pg_script], None, None, 1)
+    elapsed = time.monotonic() - t0
+    assert rc == 124
+    assert "timed out" in out
+    assert elapsed < 5.0
+
+
+def test_bus_router_reconciles_dead_letter_pcc_bug_once_fixed(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Dead-letter reconcile bug",
+            "--description",
+            "Reconciles dead_letter entry once bug is marked fixed.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    key = f"pcc-bug-{bug_id}-new"
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+
+    _run_bridge(root, "triage", bug_id, "--status", "fixed", "--actor", "claude-code")
+    day_events = [l for l in day_file.read_text().splitlines() if l.strip()]
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": len(day_events)}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": None,
+                        "last_error": "print_timeout",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": key},
+                        "delivery_event": ev,
+                        "status": "dead_letter",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: (0, "ok"),
+    )
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "resolved"
+    assert entry["resolution"] == "pcc_bug_fixed_after_dead_letter"
+
+
+def test_bus_router_retry_resolves_triaged_blocked_pcc_bug(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Triaged blocked retry bug",
+            "--description",
+            "Bug marked triaged awaiting Jim decision must not retry.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    key = f"pcc-bug-{bug_id}-new"
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+
+    _run_bridge(root, "triage", bug_id, "--status", "triaged", "--actor", "antigravity", "--note", "needs spec decision")
+    day_events = [l for l in day_file.read_text().splitlines() if l.strip()]
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": len(day_events)}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "exit 1",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": key},
+                        "delivery_event": ev,
+                        "status": "retrying",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "resolved"
+    assert entry["resolution"] == "pcc_bug_triaged_blocked"
+
+
+def test_triage_idempotent_repeat_does_not_double_wake_reporter(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Idempotent triage repeat test",
+            "--description",
+            "Repeating triage fixed with the same PR must not wake twice.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+
+    pr = "https://github.com/northidaholabs/pointcloudcraft/pull/123"
+    t1 = json.loads(
+        _run_bridge(root, "triage", bug_id, "--status", "fixed", "--pr", pr, "--actor", "claude-code").stdout
+    )
+    t2 = json.loads(
+        _run_bridge(root, "triage", bug_id, "--status", "fixed", "--pr", pr, "--actor", "claude-code").stdout
+    )
+    assert t1["publish_status"] == "published"
+    assert t2["publish_status"] == "unchanged"
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    triage_events = [
+        e
+        for e in (json.loads(line) for line in day_file.read_text().splitlines() if line.strip())
+        if e.get("idempotency_key", "").startswith(f"pcc-triage-{bug_id}-")
+    ]
+    assert len(triage_events) == 1
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert len(calls) == 1
+
+
+def test_bus_router_new_event_skips_wake_if_pcc_bug_already_claimed_or_fixed(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Already claimed before router pass",
+            "--description",
+            "New event must not wake fixer if ledger already shows in_progress.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    _run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "claude-code")
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []
