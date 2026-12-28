@@ -138,9 +138,10 @@ def _cursor_tuple(cur: dict[str, Any] | None) -> tuple[str, int]:
     return (str(cur.get("file") or ""), line)
 
 
-def _open_conn(db_path: Path, *, create: bool = True) -> sqlite3.Connection:
+def _open_conn(db_path: Path, *, create: bool = True, allow_immutable: bool = True) -> sqlite3.Connection:
     if not create:
-        conn = sqlite3.connect(_ro_uri(db_path), uri=True, timeout=5.0)
+        uri = _ro_uri(db_path) if allow_immutable else f"file:{db_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,14 +261,27 @@ def load_failed_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str | No
     """Read-only helper for webhook_health.py to inspect jobs from router.db."""
     if not db_path.is_file():
         return None, None
+    uri = _ro_uri(db_path)
+    used_immutable = "immutable=1" in uri
     try:
-        conn = sqlite3.connect(_ro_uri(db_path), uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
         try:
-            _, _, failed = _read_state_tx(conn)
-            return failed, None
-        finally:
-            conn.close()
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                _, _, failed = _read_state_tx(conn)
+                return failed, None
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError:
+            if not used_immutable:
+                raise
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                _, _, failed = _read_state_tx(conn)
+                return failed, None
+            finally:
+                conn.close()
     except (sqlite3.Error, OSError, json.JSONDecodeError, ValueError) as exc:
         return None, f"{db_path.name}: {type(exc).__name__}"
 
@@ -306,11 +320,21 @@ class RouterStore:
             return cursor, delivered, failed, quarantined
 
         try:
-            conn = _open_conn(self.db_path, create=not dry_run)
+            used_immutable = dry_run and ("immutable=1" in _ro_uri(self.db_path))
             try:
-                cursor, delivered, failed = _read_state_tx(conn)
-            finally:
-                conn.close()
+                conn = _open_conn(self.db_path, create=not dry_run, allow_immutable=used_immutable)
+                try:
+                    cursor, delivered, failed = _read_state_tx(conn)
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                if not used_immutable:
+                    raise
+                conn = _open_conn(self.db_path, create=False, allow_immutable=False)
+                try:
+                    cursor, delivered, failed = _read_state_tx(conn)
+                finally:
+                    conn.close()
         except (sqlite3.DatabaseError, json.JSONDecodeError, ValueError) as exc:
             if not _is_corruption_error(exc):
                 raise
@@ -359,6 +383,21 @@ class RouterStore:
                     existing = list(merged_wakes.get(seat) or [])
                     merged_wakes[seat] = sorted(set(existing + wakes))
             delivered = {"keys": merged_keys, "recent_wakes": merged_wakes}
+            snap_failed, _ = _load_legacy_failed(self.failed_path, ts, dry_run=dry_run)
+            merged_entries = dict(failed.get("entries") or {})
+            for fid, entry in (snap_failed.get("entries") or {}).items():
+                merged_entries.setdefault(str(fid), entry)
+            merged_alerted = list(failed.get("alerted") or [])
+            seen_alerts = set(merged_alerted)
+            for akey in (snap_failed.get("alerted") or []):
+                if akey not in seen_alerts:
+                    merged_alerted.append(akey)
+                    seen_alerts.add(akey)
+            failed = {
+                "entries": merged_entries,
+                "alerted": merged_alerted[-2000:],
+                "evicted": max(int(failed.get("evicted", 0)), int(snap_failed.get("evicted", 0))),
+            }
             if not dry_run:
                 conn = _open_conn(self.db_path, create=True)
                 try:

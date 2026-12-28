@@ -528,7 +528,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         requested_owner = (
             (args.lease_owner or "").strip()
             or os.environ.get("AGENT_BUS_JOB_UNIT", "").strip()
-            or f"{args.actor}:{os.getpid()}"
+            or str(args.actor).strip()
         )
         if args.renew_lease:
             if args.status != "in_progress":
@@ -550,6 +550,13 @@ def cmd_triage(args: argparse.Namespace) -> int:
             existing_owner = str(existing.get("lease_owner") or "").strip()
             if args.renew_lease and existing_owner and requested_owner == existing_owner:
                 lease_renewed = True
+            elif args.renew_lease and existing_owner and requested_owner != existing_owner and not (exp_dt is not None and exp_dt < now):
+                print(
+                    f"error: cannot renew lease on {args.bug_id!r}: owner mismatch "
+                    f"(held by {existing_owner!r}, requested by {requested_owner!r})",
+                    file=sys.stderr,
+                )
+                return 2
             elif exp_dt is not None and exp_dt < now:
                 lease_expired_takeover = True
             else:

@@ -1404,7 +1404,7 @@ def route_pending(
                 "note": (
                     f"Quarantined corrupt state/router/{quarantined_state.name.split('.corrupt-')[0]} to "
                     f"{quarantined_state.name} and continued routing; "
-                    f"any pending retry or rate-deferred deliveries in that file were dropped and need manual review."
+                    f"state was recovered from last exported snapshots (may be up to one run stale); verify pending retries."
                 ),
             }
             try:
@@ -1426,7 +1426,7 @@ def route_pending(
                 export_failed=export_failed,
             )
 
-        def save_failed():
+        def save_failed(*, export_delivered: bool = False):
             nonlocal failed_changed
             while len(entries) > max_entries:
                 victim = None
@@ -1441,7 +1441,7 @@ def route_pending(
                 failed["evicted"] = int(failed.get("evicted", 0)) + 1
                 print(f"bus_router: failure state limit reached; evicted {removed.get('status')} entry "
                       f"key={removed.get('event_key')} seat={removed.get('seat')}", file=sys.stderr)
-            _persist_state(export_failed=True)
+            _persist_state(export_delivered=export_delivered, export_failed=True)
             failed_changed = True
 
         def _is_alert_suppressed(seat: str, seat_cfg: dict[str, Any] | None, ev: dict[str, Any]) -> bool:
@@ -1657,8 +1657,7 @@ def route_pending(
                 delivered_dirty = True
                 entry["attempts"] = int(entry.get("attempts") or 0) + 1
                 _resolve_entry(entry, "delivered")
-                _persist_state(export_delivered=True)
-                save_failed()
+                save_failed(export_delivered=True)
             else:
                 record_failure(
                     ev, key, seat,

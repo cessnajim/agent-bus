@@ -463,7 +463,7 @@ class HarnessGuardrailTests(unittest.TestCase):
         self.assertEqual([r.status for r in res], ["delivered"])
         self.assertEqual(len(list((self.root / "state" / "router").glob("failed.json.corrupt-*"))), 1)
         self.assertEqual(len(alerts), 1)
-        self.assertIn("dropped", alerts[0]["note"])
+        self.assertIn("recovered from last exported snapshots", alerts[0]["note"])
 
     def test_p1_8_partial_trailing_line_edge_cases(self) -> None:
         ev_file = self.root / "events" / "2026-12-27.jsonl"

@@ -678,3 +678,76 @@ def test_router_store_corrupt_legacy_failed_json_migrates_cleanly(tmp_path: Path
     assert "x::Antigravity" in deliv["keys"]
     assert failed == {"entries": {}, "alerted": [], "evicted": 0}
     assert store.db_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests (Opus Round 2 critique findings)
+# ---------------------------------------------------------------------------
+
+def test_triage_renew_lease_default_owner_stable_across_pids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _make_bus_root(tmp_path)
+    monkeypatch.setenv("AGENT_BUS_ROOT", str(root))
+    monkeypatch.delenv("AGENT_BUS_JOB_UNIT", raising=False)
+
+    assert pcc_bug_bridge.main([
+        "report", "--actor", "antigravity", "--severity", "low", "--component", "cli",
+        "--title", "Stable owner renew test", "--description", "Renewing without --lease-owner across PIDs",
+    ]) == 0
+    bug_id = json.loads(capsys.readouterr().out)["bug_id"]
+
+    with mock.patch.object(os, "getpid", return_value=11111):
+        assert pcc_bug_bridge.main([
+            "triage", bug_id, "--status", "in_progress", "--actor", "antigravity", "--lease-ttl", "60",
+        ]) == 0
+        capsys.readouterr()
+
+    with mock.patch.object(os, "getpid", return_value=22222):
+        assert pcc_bug_bridge.main([
+            "triage", bug_id, "--status", "in_progress", "--actor", "antigravity",
+            "--lease-ttl", "1800", "--renew-lease",
+        ]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["publish_status"] == "published"
+
+    with mock.patch.object(os, "getpid", return_value=33333):
+        assert pcc_bug_bridge.main([
+            "triage", bug_id, "--status", "in_progress", "--actor", "claude-code",
+            "--lease-ttl", "1800", "--renew-lease",
+        ]) == 2
+        err = capsys.readouterr().err
+        assert "owner mismatch" in err
+
+
+def test_router_store_rollforward_merges_failed_entries(tmp_path: Path) -> None:
+    import router_store  # noqa: E402
+
+    root = _make_bus_root(tmp_path)
+    state_dir = root / "state" / "router"
+    store = router_store.RouterStore(state_dir)
+    store.save_state(
+        cursor={"file": "2026-12-28.jsonl", "line": 1},
+        delivered={"keys": {}, "recent_wakes": {}},
+        failed={"entries": {}, "alerted": [], "evicted": 0},
+    )
+
+    (state_dir / "cursor.json").write_text(json.dumps({"file": "2026-12-28.jsonl", "line": 5}), encoding="utf-8")
+    (state_dir / "failed.json").write_text(json.dumps({
+        "entries": {
+            "rollback-fail::Claude Code": {
+                "event_key": "rollback-fail",
+                "seat": "Claude Code",
+                "status": "retrying",
+                "attempts": 1,
+                "max_attempts": 4,
+                "updated_at": "2026-12-28T00:05:00+00:00",
+            }
+        },
+        "alerted": ["alert-rb-1"],
+        "evicted": 0,
+    }), encoding="utf-8")
+
+    cur, _, failed, q = store.load_state(dry_run=False, now_ts=1_766_900_300.0)
+    assert q is None
+    assert cur["line"] == 5
+    assert "rollback-fail::Claude Code" in failed["entries"]
+    assert "alert-rb-1" in failed["alerted"]
