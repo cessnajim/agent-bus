@@ -387,6 +387,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         for bid, row in bugs.items():
             if (
                 isinstance(row, dict)
+                and row.get("source") == "internal_agent"
                 and row.get("fingerprint") == fingerprint
                 and row.get("status") in ("new", "triaged", "in_progress", "fixed")
             ):
@@ -557,8 +558,15 @@ def cmd_triage(args: argparse.Namespace) -> int:
         tag = f"{args.bug_id}-{args.status}"
         if args.pr:
             tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
+        tag += f"-{secrets.token_hex(3)}"
         note = (args.note or f"Triage by {args.actor}: {args.bug_id} -> {args.status}")[:400]
         res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-triage-{tag}", refs=refs, note=note)
+    if res.get("status") != "published":
+        print(
+            f"error: triage publish for {args.bug_id!r} returned status={res.get('status')!r}",
+            file=sys.stderr,
+        )
+        return 1
     print(
         json.dumps(
             {

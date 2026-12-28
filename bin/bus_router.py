@@ -447,6 +447,15 @@ def sign_github_style(secret: str, raw_body: bytes) -> str:
     return f"sha256={sig}"
 
 
+def _cli_output_is_timeout(rc: int, out: str) -> bool:
+    if rc == 124:
+        return True
+    if rc == 0:
+        return False
+    low = str(out or "").lower()
+    return any(tok in low for tok in ("deadline_exceeded", "print_timeout", "print timeout", "timed out"))
+
+
 def _default_run_cmd(
     cmd: list[str],
     cwd: str | None,
@@ -599,7 +608,7 @@ def _deliver_one(
             adapter=adapter,
             status="error",
             detail=f"exit {rc}: {out}",
-            uncertain=(rc == 124),
+            uncertain=_cli_output_is_timeout(rc, out),
         )
 
     if adapter in ("herdr_pane", "herdr"):
@@ -1100,6 +1109,17 @@ def route_pending(
             failed["alerted"] = failed["alerted"][-2000:]
             save_failed()
 
+        def _is_pcc_new_bug_event(ev: dict[str, Any], key: str) -> bool:
+            return (
+                ev.get("topic") == "pcc.bug_reported"
+                and key.startswith("pcc-bug-")
+                and key.endswith("-new")
+            )
+
+        def _load_pcc_bugs() -> dict[str, Any]:
+            bugs = _load_json(root / "state" / "pcc_bugs.json", {}).get("bugs")
+            return bugs if isinstance(bugs, dict) else {}
+
         def record_failure(ev, key, seat, res):
             fid = f"{key}::{seat}"
             previous = entries.get(fid)
@@ -1122,6 +1142,15 @@ def route_pending(
                 or str(ev.get("topic", "")).startswith("alert.")
                 or ev.get("actor") == "bus-router"
             )
+            last_error = _redact(res.detail, config)
+            if _is_pcc_new_bug_event(ev, key) and res.uncertain:
+                bug_id = str(refs.get("bug_id") or "")
+                bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+                if isinstance(bug_row, dict) and bug_row.get("status") == "in_progress":
+                    last_error += (
+                        f" [bug is in_progress — likely stranded mid-fix; inspect worktree "
+                        f"fix/{bug_id} and resume or triage --force]"
+                    )
             delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
             entries[fid] = {
                 "event_key": key,
@@ -1129,7 +1158,7 @@ def route_pending(
                 "attempts": attempts,
                 "max_attempts": limit,
                 "next_retry_at": None if dead else _iso(now + delay),
-                "last_error": _redact(res.detail, config)[:1200],
+                "last_error": last_error[:1200],
                 "adapter_trace": res.adapter_trace,
                 "event": summary,
                 "delivery_event": clean,
@@ -1198,6 +1227,57 @@ def route_pending(
                     save_failed()
                     emit_alert(fid)
                 continue
+            if _is_pcc_new_bug_event(ev, key):
+                bug_id = str((ev.get("refs") or {}).get("bug_id") or "")
+                bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+                bug_status = str(bug_row.get("status") or "") if isinstance(bug_row, dict) else ""
+                if bug_status in ("fixed", "wontfix", "duplicate"):
+                    if not dry_run:
+                        entry.update(
+                            status="resolved",
+                            next_retry_at=None,
+                            updated_at=_iso(now),
+                            resolution=f"pcc_bug_{bug_status}",
+                        )
+                        entry.pop("delivery_event", None)
+                        if entry.get("alert_status") in ("pending", "rate_deferred"):
+                            entry["alert_status"] = "suppressed"
+                        save_failed()
+                    continue
+                if bug_status == "in_progress":
+                    if int(entry.get("attempts") or 0) == 0:
+                        if not dry_run:
+                            entry.update(
+                                status="resolved",
+                                next_retry_at=None,
+                                updated_at=_iso(now),
+                                resolution="pcc_bug_in_progress_external",
+                            )
+                            entry.pop("delivery_event", None)
+                            if entry.get("alert_status") in ("pending", "rate_deferred"):
+                                entry["alert_status"] = "suppressed"
+                            save_failed()
+                        continue
+                    if not dry_run:
+                        suppressed = (
+                            _uses_larry_webhook(seat, seat_cfg, config)
+                            or str(ev.get("topic", "")).startswith("alert.")
+                            or ev.get("actor") == "bus-router"
+                        )
+                        if entry.get("alert_status") in (None, "rate_deferred"):
+                            entry["alert_status"] = "suppressed" if suppressed else "pending"
+                        entry.update(
+                            status="dead_letter",
+                            next_retry_at=None,
+                            updated_at=_iso(now),
+                            last_error=(
+                                f"prior attempt failed after claiming {bug_id} in_progress; "
+                                f"manual resume required (inspect worktree fix/{bug_id} and triage --force)"
+                            ),
+                        )
+                        save_failed()
+                        emit_alert(fid)
+                    continue
             wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
             if len(wakes) >= max_wakes:
                 results.append(DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="skipped_rate",
