@@ -1417,3 +1417,500 @@ def test_bus_router_new_event_skips_wake_if_pcc_bug_already_claimed_or_fixed(tmp
         run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
     )
     assert calls == []
+
+
+def test_killpg_reaps_grandchild_after_leader_exits(tmp_path: Path) -> None:
+    import time
+    import bus_router  # noqa: E402
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, signal, subprocess, sys, time; "
+        "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid)); "
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+        "time.sleep(30)"
+    )
+    t0 = time.monotonic()
+    rc, out = bus_router._default_run_cmd([sys.executable, "-c", script], None, None, 1)
+    assert rc == 124
+    assert "timed out" in out
+    assert pid_file.is_file()
+    gc_pid = int(pid_file.read_text().strip())
+
+    # Wait briefly for kernel to terminate the SIGKILLed grandchild (state Z counts as dead
+    # in minimal PID namespaces where PID 1 does not reap reparented children).
+    def _pid_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat_path = Path(f"/proc/{pid}/stat")
+        if not stat_path.exists():
+            return True
+        try:
+            parts = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)
+            return len(parts) == 2 and parts[1].strip().startswith("Z")
+        except OSError:
+            return True
+
+    dead = False
+    while time.monotonic() - t0 < 4.0:
+        if _pid_dead(gc_pid):
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead, f"grandchild PID {gc_pid} survived after leader exited on SIGTERM"
+
+
+def test_lint_warns_print_timeout_without_uncertain_config() -> None:
+    import bus_router  # noqa: E402
+
+    cfg_missing = {
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["agy", "-p", "{prompt}", "--print-timeout", "150s"],
+                "timeout": 180,
+            }
+        }
+    }
+    errs, warns = bus_router.lint_config_detailed(cfg_missing, environ={})
+    assert errs == []
+    assert any("--print-timeout" in w for w in warns)
+
+    cfg_ok = {
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["agy", "-p", "{prompt}", "--print-timeout", "150s"],
+                "timeout": 180,
+                "uncertain_exit_codes": [3],
+                "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
+                "detach": True,
+                "detach_mode": "auto",
+            }
+        }
+    }
+    errs2, warns2 = bus_router.lint_config_detailed(cfg_ok, environ={})
+    assert errs2 == []
+    assert warns2 == []
+
+    cfg_bad_detach = {
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["agy", "-p", "{prompt}"],
+                "detach": "yes",
+                "detach_mode": "bogus",
+            }
+        }
+    }
+    errs3, _ = bus_router.lint_config_detailed(cfg_bad_detach, environ={})
+    assert len(errs3) == 2
+
+    cfg_popen_systemd = {
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["agy", "-p", "{prompt}"],
+                "detach": True,
+                "detach_mode": "popen",
+                "max_in_flight": 0,
+            }
+        }
+    }
+    errs4, warns4 = bus_router.lint_config_detailed(cfg_popen_systemd, environ={"INVOCATION_ID": "abc"})
+    assert any("max_in_flight" in e for e in errs4)
+    assert any("popen" in w for w in warns4)
+
+
+def test_pcc_bug_guard_skips_new_event_when_already_triaged(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Already triaged before first wake",
+            "--description",
+            "New event must not wake fixer if ledger already shows triaged.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    _run_bridge(root, "triage", bug_id, "--status", "triaged", "--actor", "claude-code", "--note", "blocked")
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []
+
+
+def test_detached_cli_oneshot_releases_lock_and_reconciles_success_and_uncertain_timeout(tmp_path: Path) -> None:
+    import time
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    day_file = root / "events" / "2026-12-28.jsonl"
+    ok_script = "import time; time.sleep(0.2); print('detached-ok')"
+    fail_script = (
+        "import sys, time; time.sleep(0.2); "
+        "sys.stderr.write('AGY_ERROR: DEADLINE_EXCEEDED print_timeout\\n'); sys.exit(3)"
+    )
+
+    def _cfg(script: str, seat: str = "Antigravity") -> dict:
+        return {
+            "max_hops": 3,
+            "rate_window_seconds": 300,
+            "max_wakes_per_window": 3,
+            "seats": {
+                seat: {
+                    "adapter": "cli_oneshot",
+                    "command": [sys.executable, "-c", script],
+                    "timeout": 10,
+                    "detach": True,
+                    "detach_mode": "popen",
+                    "uncertain_exit_codes": [3],
+                    "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
+                }
+            },
+            "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+        }
+
+    # 1. Successful detached job dispatches immediately as in_flight and reconciles to delivered.
+    ev_ok = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "detached-ok-1",
+        "ts": "2026-12-28T00:00:00-08:00",
+        "refs": {"work_id": "detached-ok-1", "owner": "Antigravity"},
+        "note": "Detached success test",
+    }
+    day_file.write_text(json.dumps(ev_ok) + "\n")
+    t0 = time.monotonic()
+    res_ok = bus_router.route_pending(root, _cfg(ok_script), dry_run=False, now_epoch=1_766_900_000.0)
+    assert time.monotonic() - t0 < 2.0
+    assert any(r.status == "in_flight" for r in res_ok)
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry_ok = failed["entries"]["detached-ok-1::Antigravity"]
+    assert entry_ok["status"] == "in_flight"
+    result_path = Path(entry_ok["detached"]["result_path"])
+
+    deadline = time.monotonic() + 5.0
+    while not result_path.is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert result_path.is_file()
+
+    bus_router.route_pending(root, _cfg(ok_script), dry_run=False, now_epoch=1_766_900_005.0)
+    failed_after = json.loads((root / "state" / "router" / "failed.json").read_text())
+    assert failed_after["entries"]["detached-ok-1::Antigravity"]["status"] == "resolved"
+    assert failed_after["entries"]["detached-ok-1::Antigravity"]["resolution"] == "delivered"
+    delivered = json.loads((root / "state" / "router" / "delivered.json").read_text())
+    assert "detached-ok-1::Antigravity" in delivered["keys"]
+
+    # 2. Uncertain timeout detached job reconciles to dead_letter and emits an alert.
+    ev_to = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "detached-to-1",
+        "ts": "2026-12-28T00:01:00-08:00",
+        "refs": {"work_id": "detached-to-1", "owner": "Antigravity"},
+        "note": "Detached timeout test",
+    }
+    with day_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(ev_to) + "\n")
+    alerts: list[dict] = []
+    res_to = bus_router.route_pending(
+        root,
+        _cfg(fail_script),
+        dry_run=False,
+        now_epoch=1_766_900_010.0,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    assert any(r.status == "in_flight" for r in res_to)
+    failed_to = json.loads((root / "state" / "router" / "failed.json").read_text())
+    rp_to = Path(failed_to["entries"]["detached-to-1::Antigravity"]["detached"]["result_path"])
+    deadline = time.monotonic() + 5.0
+    while not rp_to.is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert rp_to.is_file()
+
+    bus_router.route_pending(
+        root,
+        _cfg(fail_script),
+        dry_run=False,
+        now_epoch=1_766_900_015.0,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    failed_to2 = json.loads((root / "state" / "router" / "failed.json").read_text())
+    assert failed_to2["entries"]["detached-to-1::Antigravity"]["status"] == "dead_letter"
+    assert len(alerts) == 1
+
+    # 3. Vanished in_flight worker past deadline with dead PID dead-letters with alert.
+    router_dir = root / "state" / "router"
+    vanished_key = "detached-vanished-1"
+    failed_to2["entries"][f"{vanished_key}::Antigravity"] = {
+        "event_key": vanished_key,
+        "seat": "Antigravity",
+        "attempts": 0,
+        "max_attempts": 4,
+        "next_retry_at": None,
+        "last_error": "",
+        "adapter_trace": [],
+        "event": {"topic": "work.owed", "idempotency_key": vanished_key},
+        "delivery_event": {
+            "topic": "work.owed",
+            "actor": "admin",
+            "idempotency_key": vanished_key,
+            "refs": {"work_id": vanished_key, "owner": "Antigravity"},
+        },
+        "status": "in_flight",
+        "detached": {"result_path": str(router_dir / "runs" / "nonexistent.result.json"), "pid": 999999},
+        "deadline_at": "2020-01-01T00:00:00+00:00",
+        "first_failed_at": "2020-01-01T00:00:00+00:00",
+        "updated_at": "2020-01-01T00:00:00+00:00",
+        "alert_status": "suppressed",
+    }
+    (router_dir / "failed.json").write_text(json.dumps(failed_to2))
+    alerts_v: list[dict] = []
+    bus_router.route_pending(
+        root,
+        _cfg(ok_script),
+        dry_run=False,
+        now_epoch=1_766_900_020.0,
+        publish_alert=lambda _root, alert: alerts_v.append(alert),
+    )
+    failed_v = json.loads((router_dir / "failed.json").read_text())
+    assert failed_v["entries"][f"{vanished_key}::Antigravity"]["status"] == "dead_letter"
+    assert len(alerts_v) == 1
+
+
+def test_default_run_cmd_timeout_includes_stdout_and_stderr_tails() -> None:
+    import bus_router  # noqa: E402
+
+    script = (
+        "import sys, time; "
+        "sys.stdout.write('MARKER_OUT\\n'); sys.stdout.flush(); "
+        "sys.stderr.write('MARKER_ERR\\n'); sys.stderr.flush(); "
+        "time.sleep(30)"
+    )
+    rc, out = bus_router._default_run_cmd([sys.executable, "-c", script], None, None, 1)
+    assert rc == 124
+    assert "MARKER_OUT" in out
+    assert "MARKER_ERR" in out
+
+
+def test_detached_max_in_flight_defers_second_event(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    day_file = root / "events" / "2026-12-28.jsonl"
+    evs = [
+        {
+            "topic": "work.owed",
+            "actor": "admin",
+            "idempotency_key": "mif-1",
+            "ts": "2026-12-28T00:00:00-08:00",
+            "refs": {"work_id": "mif-1", "owner": "Antigravity"},
+        },
+        {
+            "topic": "work.owed",
+            "actor": "admin",
+            "idempotency_key": "mif-2",
+            "ts": "2026-12-28T00:00:01-08:00",
+            "refs": {"work_id": "mif-2", "owner": "Antigravity"},
+        },
+    ]
+    day_file.write_text("\n".join(json.dumps(e) for e in evs) + "\n")
+    cfg = {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 5,
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": [sys.executable, "-c", "import time; time.sleep(0.5)"],
+                "timeout": 10,
+                "detach": True,
+                "detach_mode": "popen",
+                "max_in_flight": 1,
+            }
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    res = bus_router.route_pending(root, cfg, dry_run=False, now_epoch=1_766_900_000.0)
+    assert any(r.event_key == "mif-1" and r.status == "in_flight" for r in res)
+    assert any(r.event_key == "mif-2" and r.status == "skipped_rate" and "max_in_flight" in r.detail for r in res)
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    assert failed["entries"]["mif-1::Antigravity"]["status"] == "in_flight"
+    assert failed["entries"]["mif-2::Antigravity"]["status"] == "retrying"
+    assert failed["entries"]["mif-2::Antigravity"]["alert_status"] == "rate_deferred"
+
+
+def test_detached_in_flight_past_hard_deadline_dead_letters_even_if_pid_alive(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    key = "stuck-pid-1"
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": None,
+                        "last_error": "",
+                        "adapter_trace": [],
+                        "event": {"topic": "work.owed", "idempotency_key": key},
+                        "delivery_event": {
+                            "topic": "work.owed",
+                            "actor": "admin",
+                            "idempotency_key": key,
+                            "refs": {"work_id": key, "owner": "Antigravity"},
+                        },
+                        "status": "in_flight",
+                        "detached": {"result_path": str(router_dir / "runs" / "missing.result.json"), "pid": os.getpid()},
+                        "deadline_at": "2020-01-01T00:00:00+00:00",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "suppressed",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+    alerts: list[dict] = []
+    cfg = {
+        "max_hops": 3,
+        "seats": {"Antigravity": {"adapter": "cli_oneshot", "command": ["echo", "ok"], "detach": True}},
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    bus_router.route_pending(
+        root, cfg, dry_run=False, now_epoch=1_766_900_000.0,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    failed = json.loads((router_dir / "failed.json").read_text())
+    assert failed["entries"][f"{key}::Antigravity"]["status"] == "dead_letter"
+    assert "hard deadline" in failed["entries"][f"{key}::Antigravity"]["last_error"]
+    assert len(alerts) == 1
+
+
+def test_detached_deadline_race_rechecks_result_file(tmp_path: Path, monkeypatch) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    router_dir = root / "state" / "router"
+    runs_dir = router_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    res_file = runs_dir / "race.result.json"
+    key = "race-ok-1"
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": None,
+                        "last_error": "",
+                        "adapter_trace": [],
+                        "event": {"topic": "work.owed", "idempotency_key": key},
+                        "delivery_event": {
+                            "topic": "work.owed",
+                            "actor": "admin",
+                            "idempotency_key": key,
+                            "refs": {"work_id": key, "owner": "Antigravity"},
+                        },
+                        "status": "in_flight",
+                        "detached": {"result_path": str(res_file), "pid": 999999},
+                        "deadline_at": "2020-01-01T00:00:00+00:00",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "suppressed",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+
+    def _race_alive(_meta):
+        res_file.write_text(json.dumps({"rc": 0, "out": "finished in race", "uncertain": False}))
+        return False
+
+    monkeypatch.setattr(bus_router, "_detached_worker_alive", _race_alive)
+    cfg = {
+        "max_hops": 3,
+        "seats": {"Antigravity": {"adapter": "cli_oneshot", "command": ["echo", "ok"], "detach": True}},
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    bus_router.route_pending(root, cfg, dry_run=False, now_epoch=1_766_900_000.0)
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "resolved"
+    assert entry["resolution"] == "delivered"
+
+
+def test_detached_launch_failure_cleans_up_job_file_and_retries(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    day_file = root / "events" / "2026-12-28.jsonl"
+    ev = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "launch-fail-1",
+        "ts": "2026-12-28T00:00:00-08:00",
+        "refs": {"work_id": "launch-fail-1", "owner": "Antigravity"},
+    }
+    day_file.write_text(json.dumps(ev) + "\n")
+
+    def _fail_run(*_args, **_kwargs):
+        raise subprocess.CalledProcessError(1, "systemd-run", stderr="unit failed")
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    cfg = {
+        "max_hops": 3,
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["echo", "ok"],
+                "detach": True,
+                "detach_mode": "systemd_run",
+            }
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    bus_router.route_pending(
+        root, cfg, dry_run=False, now_epoch=1_766_900_000.0,
+        publish_alert=lambda _r, _a: None,
+    )
+    runs_dir = root / "state" / "router" / "runs"
+    assert list(runs_dir.glob("*.job.json")) == []
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry = failed["entries"]["launch-fail-1::Antigravity"]
+    assert entry["status"] == "retrying"
+    assert "unit failed" in entry["last_error"]
