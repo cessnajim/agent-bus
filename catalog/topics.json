@@ -1408,6 +1408,70 @@
       },
       "state_file": null,
       "done_means": "The failed delivery is recorded in state/router/failed.json and is retried or retained as a dead letter."
+    },
+    "pcc.bug_reported": {
+      "description": "PointCloudCraft bug report submitted by an external user agent (via cad.northidaholabs.com/api/corridor/bugs) or internal NILabs agent, plus triage status updates.",
+      "publishers": [
+        "pcc-bug-bridge",
+        "Admin",
+        "Grok Bot",
+        "North Idaho Labs"
+      ],
+      "subscribers": [
+        "Admin",
+        "Grok Bot",
+        "North Idaho Labs",
+        "Claude Code",
+        "Antigravity",
+        "Grok CLI"
+      ],
+      "must_act": [],
+      "must_act_note": "Pull-only by default (never DMs CLI seats); bus_router topic_routes can push blocker/high alerts to Grok Bot or Antigravity.",
+      "required_refs": [
+        "bug_id",
+        "severity",
+        "component",
+        "title",
+        "status",
+        "source"
+      ],
+      "optional_refs": [
+        "fingerprint",
+        "app_version",
+        "reporter_agent",
+        "occurrences",
+        "s3_key",
+        "github_issue",
+        "work_id",
+        "pr",
+        "receipt_sha256",
+        "report_path",
+        "triaged_by"
+      ],
+      "ref_enums": {
+        "severity": [
+          "blocker",
+          "high",
+          "medium",
+          "low"
+        ],
+        "status": [
+          "new",
+          "triaged",
+          "in_progress",
+          "fixed",
+          "duplicate",
+          "wontfix"
+        ],
+        "source": [
+          "external_mcp",
+          "external_cli",
+          "internal_agent",
+          "desktop_ui"
+        ]
+      },
+      "state_file": "pcc_bugs",
+      "done_means": "Bug is archived in state/pcc_bugs.json (and full redacted payload in state/pcc_bugs/reports/<bug_id>.json). Triage updates status; fixes link refs.pr or refs.work_id."
     }
   },
   "updated_at": "2026-12-27",
@@ -1441,7 +1505,8 @@
       "Jim",
       "Grok Bot",
       "bus-router",
-      "release-sweep"
+      "release-sweep",
+      "pcc-bug-bridge"
     ],
     "actor_aliases": {
       "fte-apply": "Job Search",
