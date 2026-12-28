@@ -696,3 +696,724 @@ def test_cmd_report_deduplicates_matching_fingerprint(tmp_path: Path) -> None:
     }
     catalog = json.loads((REPO / "catalog" / "topics.json").read_text())
     assert bus_router.resolve_targets(ev2, rconf, catalog=catalog) == []
+
+
+def _pcc_route_config(seat: str = "Antigravity") -> dict:
+    return {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 3,
+        "topic_routes": {
+            "pcc.bug_reported": [
+                {
+                    "targets": [seat],
+                    "when_refs": {"status": "new", "source": ["internal_agent"]},
+                    "key_prefix": "pcc-bug-pcc-",
+                    "key_suffix": "-new",
+                },
+                {
+                    "targets": ["refs.reporter_agent"],
+                    "when_refs": {
+                        "status": ["fixed", "wontfix", "duplicate"],
+                        "source": ["internal_agent"],
+                    },
+                    "key_prefix": "pcc-triage-",
+                },
+            ]
+        },
+        "seats": {
+            seat: {
+                "adapter": "cli_oneshot",
+                "command": ["agy", "-p", "{prompt}", "--print-timeout", "150s"],
+                "timeout": 180,
+                "uncertain_exit_codes": [3],
+                "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
+            }
+        },
+        "retry": {
+            "max_attempts": 4,
+            "base_delay_seconds": 60,
+            "max_delay_seconds": 3600,
+            "max_entries": 200,
+        },
+    }
+
+
+def test_bus_router_cli_oneshot_print_timeout_is_uncertain_and_dead_letters(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    rep = _run_bridge(
+        root,
+        "report",
+        "--actor",
+        "antigravity",
+        "--title",
+        "Timeout mid-fix test bug",
+        "--description",
+        "Reproduces agy print timeout after claiming in_progress.",
+        "--component",
+        "viewer",
+        "--severity",
+        "medium",
+    )
+    bug_id = json.loads(rep.stdout)["bug_id"]
+    key = f"pcc-bug-{bug_id}-new"
+    cfg = _pcc_route_config("Antigravity")
+
+    agy_err = (
+        '[agy] print timeout after 2m30s with turn in progress; returning partial output\n'
+        'error: print timeout after 2m30s with the turn still in progress; the response is partial\n'
+        'AGY_ERROR: {"short_error":"print timeout after 2m30s with the turn still in progress; '
+        'the response is partial","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}'
+    )
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd, cwd, stdin_text, timeout):
+        calls.append(cmd)
+        # Simulate the agent claiming in_progress before timing out mid-fix.
+        _run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "antigravity")
+        return 3, agy_err
+
+    alerts: list[dict] = []
+    # First confirm deliver_to_seat marks print_timeout as uncertain=True.
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+    direct = bus_router.deliver_to_seat(
+        ev,
+        "Antigravity",
+        cfg["seats"]["Antigravity"],
+        config=cfg,
+        dry_run=False,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: (3, agy_err),
+    )
+    assert direct.status == "error"
+    assert direct.uncertain is True
+
+    results = bus_router.route_pending(
+        root,
+        cfg,
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=fake_run_cmd,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    assert len(calls) == 1
+    assert any(r.status == "error" and r.uncertain for r in results)
+
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "dead_letter"
+    assert entry["next_retry_at"] is None
+    assert "in_progress" in entry["last_error"]
+    assert len(alerts) == 1
+
+    # Running route_pending again must NEVER spawn a second attempt.
+    bus_router.route_pending(
+        root,
+        cfg,
+        dry_run=False,
+        now_epoch=1_766_901_000.0,
+        run_cmd=fake_run_cmd,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    assert len(calls) == 1
+
+
+def test_bus_router_retry_never_resolves_stranded_in_progress_pcc_bug(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    rep = _run_bridge(
+        root,
+        "report",
+        "--actor",
+        "antigravity",
+        "--title",
+        "Non-timeout crash after claim",
+        "--description",
+        "Attempt 1 claimed in_progress then crashed with exit 1.",
+        "--component",
+        "viewer",
+        "--severity",
+        "medium",
+    )
+    bug_id = json.loads(rep.stdout)["bug_id"]
+    _run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "antigravity")
+    key = f"pcc-bug-{bug_id}-new"
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[0])
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": 2}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "exit 1: crash after claim",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": key},
+                        "delivery_event": ev,
+                        "status": "retrying",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+
+    calls: list[list[str]] = []
+    alerts: list[dict] = []
+
+    def fail_if_called(cmd, cwd, stdin_text, timeout):
+        calls.append(cmd)
+        raise AssertionError("retry must not call run_cmd for stranded in_progress bug")
+
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=fail_if_called,
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    assert calls == []
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "dead_letter"
+    assert entry["next_retry_at"] is None
+    assert "in_progress" in entry["last_error"]
+    assert len(alerts) == 1
+    assert alerts[0]["refs"]["status"] == "dead_letter"
+    assert bug_id in alerts[0]["note"]
+    assert "stranded_in_progress" in alerts[0]["note"]
+
+
+def test_bus_router_rate_deferred_pcc_bug_skips_wake_when_closed_or_claimed(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    b_fixed = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Rate-deferred bug already fixed",
+            "--description",
+            "Bug was fixed while rate-deferred before attempt 1.",
+            "--component",
+            "qa",
+            "--severity",
+            "low",
+        ).stdout
+    )["bug_id"]
+    b_claimed = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Rate-deferred bug already claimed",
+            "--description",
+            "Bug was claimed externally while rate-deferred before attempt 1.",
+            "--component",
+            "qa",
+            "--severity",
+            "low",
+        ).stdout
+    )["bug_id"]
+
+    _run_bridge(root, "triage", b_fixed, "--status", "fixed", "--actor", "claude-code")
+    _run_bridge(root, "triage", b_claimed, "--status", "in_progress", "--actor", "claude-code")
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    events = [json.loads(line) for line in day_file.read_text().splitlines() if line.strip()]
+    ev_by_key = {e["idempotency_key"]: e for e in events}
+    k_fixed = f"pcc-bug-{b_fixed}-new"
+    k_claimed = f"pcc-bug-{b_claimed}-new"
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": len(events)}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{k_fixed}::Antigravity": {
+                        "event_key": k_fixed,
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "rate limited (3/3 in 300s)",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": k_fixed},
+                        "delivery_event": ev_by_key[k_fixed],
+                        "status": "retrying",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "rate_deferred",
+                    },
+                    f"{k_claimed}::Antigravity": {
+                        "event_key": k_claimed,
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "rate limited (3/3 in 300s)",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": k_claimed},
+                        "delivery_event": ev_by_key[k_claimed],
+                        "status": "retrying",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "rate_deferred",
+                    },
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []
+    failed = json.loads((router_dir / "failed.json").read_text())
+    e_fixed = failed["entries"][f"{k_fixed}::Antigravity"]
+    e_claimed = failed["entries"][f"{k_claimed}::Antigravity"]
+    assert e_fixed["status"] == "resolved"
+    assert e_fixed["resolution"] == "pcc_bug_fixed"
+    assert e_fixed["alert_status"] == "suppressed"
+    assert e_claimed["status"] == "resolved"
+    assert e_claimed["resolution"] == "pcc_bug_in_progress_external"
+    assert e_claimed["alert_status"] == "suppressed"
+
+
+def test_triage_same_day_reclaim_uses_nonce_and_updates_ledger(tmp_path: Path, monkeypatch) -> None:
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Same-day reclaim triage key test",
+            "--description",
+            "Verifies repeated same-day triage calls never drop silently.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+
+    t1 = json.loads(_run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "antigravity").stdout)
+    t2 = json.loads(_run_bridge(root, "triage", bug_id, "--status", "triaged", "--actor", "antigravity").stdout)
+    t3 = json.loads(_run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "claude-code").stdout)
+    t4 = json.loads(
+        _run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "grok-cli", "--force").stdout
+    )
+    for t in (t1, t2, t3, t4):
+        assert t["publish_status"] == "published"
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    triage_events = [
+        e
+        for e in (json.loads(line) for line in day_file.read_text().splitlines() if line.strip())
+        if e.get("idempotency_key", "").startswith(f"pcc-triage-{bug_id}-")
+    ]
+    assert len(triage_events) == 4
+    keys = [e["idempotency_key"] for e in triage_events]
+    assert len(set(keys)) == 4
+    assert triage_events[-1]["refs"]["triaged_by"] == "grok-cli"
+
+    state = json.loads((root / "state" / "pcc_bugs.json").read_text())
+    row = state["bugs"][bug_id]
+    assert row["status"] == "in_progress"
+    assert row["last_key"] == keys[-1]
+
+    # If publish_event unexpectedly returns duplicate, cmd_triage exits non-zero (1).
+    monkeypatch.setenv("AGENT_BUS_ROOT", str(root))
+    monkeypatch.setattr(bridge, "_publish_event", lambda *a, **kw: {"status": "duplicate"})
+    rc = bridge.main(["triage", bug_id, "--status", "triaged", "--actor", "grok-cli"])
+    assert rc == 1
+
+
+def test_cmd_report_does_not_dedup_internal_report_into_external_bug(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    title = "Crash on empty tile in extract"
+    cmd = "pcc extract-native"
+    fp = bridge.compute_fingerprint("native_extract", title, cmd)
+    ext_id = "pcc-20261228-e77e77a1"
+    s3_key = f"bugs/pcc/2026-12-28/{ext_id}.json"
+    objects = {
+        "bugs/pcc/index.json": json.dumps(
+            {
+                "version": 1,
+                "bugs": [
+                    {
+                        "bug_id": ext_id,
+                        "fingerprint": fp,
+                        "status": "new",
+                        "severity": "high",
+                        "component": "native_extract",
+                        "title": title,
+                        "source": "external_cli",
+                        "occurrences": 1,
+                        "s3_key": s3_key,
+                        "report_keys": [s3_key],
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        s3_key: json.dumps({"bug_id": ext_id, "source": "external_cli"}).encode("utf-8"),
+    }
+    bridge.sync_from_reader(_DictObjectReader(objects), root, go=True)
+
+    rep = _run_bridge(
+        root,
+        "report",
+        "--actor",
+        "antigravity",
+        "--title",
+        title,
+        "--description",
+        "Internal agent independently hit the same bug and needs auto-fix.",
+        "--component",
+        "native_extract",
+        "--severity",
+        "high",
+        "--command",
+        cmd,
+    )
+    out = json.loads(rep.stdout)
+    assert out["deduplicated"] is False
+    assert out["bug_id"] != ext_id
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+    assert ev["idempotency_key"] == f"pcc-bug-{out['bug_id']}-new"
+    assert ev["refs"]["source"] == "internal_agent"
+    catalog = json.loads((REPO / "catalog" / "topics.json").read_text())
+    assert bus_router.resolve_targets(ev, _pcc_route_config("Antigravity"), catalog=catalog) == ["Antigravity"]
+
+
+def test_bus_router_other_seat_network_timeout_remains_retryable(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    day_file = root / "events" / "2026-12-28.jsonl"
+    ev = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "work-net-timeout-1",
+        "ts": "2026-12-28T00:00:00-08:00",
+        "refs": {"work_id": "work-net-timeout-1", "owner": "Claude Code"},
+        "note": "Check transient network error retry",
+    }
+    day_file.write_text(json.dumps(ev) + "\n")
+    cfg = {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 3,
+        "seats": {
+            "Claude Code": {
+                "adapter": "cli_oneshot",
+                "command": ["claude", "-p", "{prompt}"],
+                "timeout": 180,
+            }
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    alerts: list[dict] = []
+    bus_router.route_pending(
+        root,
+        cfg,
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: (1, "Connection timed out"),
+        publish_alert=lambda _root, alert: alerts.append(alert),
+    )
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry = failed["entries"]["work-net-timeout-1::Claude Code"]
+    assert entry["status"] == "retrying"
+    assert entry["next_retry_at"] is not None
+
+
+def test_default_run_cmd_captures_stderr_timeout_markers_with_partial_stdout_and_kills_pg() -> None:
+    import time
+    import bus_router  # noqa: E402
+
+    script = (
+        "import sys; "
+        "sys.stdout.write('partial ' * 80); sys.stdout.flush(); "
+        "sys.stderr.write('AGY_ERROR: {\"status\":\"DEADLINE_EXCEEDED\",\"reason\":\"print_timeout\"}\\n'); "
+        "sys.exit(3)"
+    )
+    seat_cfg = {
+        "adapter": "cli_oneshot",
+        "command": [sys.executable, "-c", script],
+        "timeout": 5,
+        "uncertain_exit_codes": [3],
+        "uncertain_markers": ["DEADLINE_EXCEEDED", "print_timeout"],
+    }
+    ev = {"topic": "pcc.bug_reported", "actor": "pcc-bug-bridge", "idempotency_key": "pcc-bug-pcc-1-new", "refs": {}}
+    res = bus_router.deliver_to_seat(ev, "Antigravity", seat_cfg, config={}, dry_run=False)
+    assert res.status == "error"
+    assert res.uncertain is True
+    assert "DEADLINE_EXCEEDED" in res.detail
+
+    # Child spawning a background sleep grandchild must return 124 promptly without hanging pipes.
+    pg_script = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)"
+    t0 = time.monotonic()
+    rc, out = bus_router._default_run_cmd([sys.executable, "-c", pg_script], None, None, 1)
+    elapsed = time.monotonic() - t0
+    assert rc == 124
+    assert "timed out" in out
+    assert elapsed < 5.0
+
+
+def test_bus_router_reconciles_dead_letter_pcc_bug_once_fixed(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Dead-letter reconcile bug",
+            "--description",
+            "Reconciles dead_letter entry once bug is marked fixed.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    key = f"pcc-bug-{bug_id}-new"
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+
+    _run_bridge(root, "triage", bug_id, "--status", "fixed", "--actor", "claude-code")
+    day_events = [l for l in day_file.read_text().splitlines() if l.strip()]
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": len(day_events)}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": None,
+                        "last_error": "print_timeout",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": key},
+                        "delivery_event": ev,
+                        "status": "dead_letter",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: (0, "ok"),
+    )
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "resolved"
+    assert entry["resolution"] == "pcc_bug_fixed_after_dead_letter"
+
+
+def test_bus_router_retry_resolves_triaged_blocked_pcc_bug(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Triaged blocked retry bug",
+            "--description",
+            "Bug marked triaged awaiting Jim decision must not retry.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    key = f"pcc-bug-{bug_id}-new"
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    ev = json.loads(day_file.read_text().splitlines()[-1])
+
+    _run_bridge(root, "triage", bug_id, "--status", "triaged", "--actor", "antigravity", "--note", "needs spec decision")
+    day_events = [l for l in day_file.read_text().splitlines() if l.strip()]
+
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    (router_dir / "cursor.json").write_text(json.dumps({"file": day_file.name, "line": len(day_events)}))
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    f"{key}::Antigravity": {
+                        "event_key": key,
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "exit 1",
+                        "adapter_trace": [],
+                        "event": {"topic": "pcc.bug_reported", "idempotency_key": key},
+                        "delivery_event": ev,
+                        "status": "retrying",
+                        "first_failed_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []
+    failed = json.loads((router_dir / "failed.json").read_text())
+    entry = failed["entries"][f"{key}::Antigravity"]
+    assert entry["status"] == "resolved"
+    assert entry["resolution"] == "pcc_bug_triaged_blocked"
+
+
+def test_triage_idempotent_repeat_does_not_double_wake_reporter(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Idempotent triage repeat test",
+            "--description",
+            "Repeating triage fixed with the same PR must not wake twice.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+
+    pr = "https://github.com/northidaholabs/pointcloudcraft/pull/123"
+    t1 = json.loads(
+        _run_bridge(root, "triage", bug_id, "--status", "fixed", "--pr", pr, "--actor", "claude-code").stdout
+    )
+    t2 = json.loads(
+        _run_bridge(root, "triage", bug_id, "--status", "fixed", "--pr", pr, "--actor", "claude-code").stdout
+    )
+    assert t1["publish_status"] == "published"
+    assert t2["publish_status"] == "unchanged"
+
+    day_file = sorted((root / "events").glob("*.jsonl"))[-1]
+    triage_events = [
+        e
+        for e in (json.loads(line) for line in day_file.read_text().splitlines() if line.strip())
+        if e.get("idempotency_key", "").startswith(f"pcc-triage-{bug_id}-")
+    ]
+    assert len(triage_events) == 1
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert len(calls) == 1
+
+
+def test_bus_router_new_event_skips_wake_if_pcc_bug_already_claimed_or_fixed(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    bug_id = json.loads(
+        _run_bridge(
+            root,
+            "report",
+            "--actor",
+            "antigravity",
+            "--title",
+            "Already claimed before router pass",
+            "--description",
+            "New event must not wake fixer if ledger already shows in_progress.",
+            "--component",
+            "cli",
+            "--severity",
+            "medium",
+        ).stdout
+    )["bug_id"]
+    _run_bridge(root, "triage", bug_id, "--status", "in_progress", "--actor", "claude-code")
+
+    calls: list[list[str]] = []
+    bus_router.route_pending(
+        root,
+        _pcc_route_config("Antigravity"),
+        dry_run=False,
+        now_epoch=1_766_900_000.0,
+        run_cmd=lambda cmd, cwd, stdin_text, timeout: calls.append(cmd) or (0, "ok"),
+    )
+    assert calls == []

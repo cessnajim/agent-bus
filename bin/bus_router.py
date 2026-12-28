@@ -22,8 +22,10 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -447,6 +449,40 @@ def sign_github_style(secret: str, raw_body: bytes) -> str:
     return f"sha256={sig}"
 
 
+def _cli_result_is_uncertain(rc: int, out: str, seat_cfg: dict[str, Any]) -> bool:
+    if rc == 124:
+        return True
+    if rc == 0:
+        return False
+    raw_codes = seat_cfg.get("uncertain_exit_codes")
+    codes = (
+        {c for c in raw_codes if isinstance(c, int) and not isinstance(c, bool)}
+        if isinstance(raw_codes, list)
+        else set()
+    )
+    raw_markers = seat_cfg.get("uncertain_markers")
+    markers = (
+        [str(m).lower() for m in raw_markers if isinstance(m, str) and m.strip()]
+        if isinstance(raw_markers, list)
+        else []
+    )
+    low = str(out or "").lower()
+    if codes and markers:
+        return rc in codes and any(m in low for m in markers)
+    if codes:
+        return rc in codes
+    if markers:
+        return any(m in low for m in markers)
+    return False
+
+
+def _read_tail_text(fh: Any, max_bytes: int = 2000) -> str:
+    fh.seek(0, os.SEEK_END)
+    size = fh.tell()
+    fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+    return fh.read().decode("utf-8", errors="replace")
+
+
 def _default_run_cmd(
     cmd: list[str],
     cwd: str | None,
@@ -459,22 +495,56 @@ def _default_run_cmd(
     if extra_env:
         env = dict(os.environ)
         env.update(extra_env)
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-        out = (proc.stdout or proc.stderr or "").strip()[:400]
-        return proc.returncode, out
-    except subprocess.TimeoutExpired:
-        return 124, f"command timed out after {timeout}s"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return 1, str(exc)
+    with (
+        tempfile.TemporaryFile(mode="w+b") as out_fh,
+        tempfile.TemporaryFile(mode="w+b") as err_fh,
+        tempfile.TemporaryFile(mode="w+b") as in_fh,
+    ):
+        stdin_src: Any = subprocess.DEVNULL
+        if stdin_text is not None:
+            in_fh.write(stdin_text.encode("utf-8"))
+            in_fh.seek(0)
+            stdin_src = in_fh
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=stdin_src,
+                stdout=out_fh,
+                stderr=err_fh,
+                env=env,
+                start_new_session=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 1, str(exc)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            return 124, f"command timed out after {timeout}s"
+        stdout_tail = _read_tail_text(out_fh, 2000).strip()
+        stderr_tail = _read_tail_text(err_fh, 2000).strip()
+        if rc == 0:
+            out = (stdout_tail or stderr_tail)[-400:]
+        elif stdout_tail and stderr_tail:
+            out = f"{stdout_tail[-350:]}\n{stderr_tail[-450:]}"
+        else:
+            out = (stdout_tail or stderr_tail)[-800:]
+        return rc, out
 
 
 def _deliver_one(
@@ -599,7 +669,7 @@ def _deliver_one(
             adapter=adapter,
             status="error",
             detail=f"exit {rc}: {out}",
-            uncertain=(rc == 124),
+            uncertain=_cli_result_is_uncertain(rc, out, seat_cfg),
         )
 
     if adapter in ("herdr_pane", "herdr"):
@@ -1060,22 +1130,45 @@ def route_pending(
             failed_path.chmod(0o600)
             failed_changed = True
 
+        def _is_alert_suppressed(seat: str, seat_cfg: dict[str, Any] | None, ev: dict[str, Any]) -> bool:
+            return (
+                _uses_larry_webhook(seat, seat_cfg, config)
+                or str(ev.get("topic") or "").startswith("alert.")
+                or ev.get("actor") == "bus-router"
+            )
+
+        def _resolve_entry(entry: dict[str, Any], resolution: str) -> None:
+            entry.update(
+                status="resolved",
+                next_retry_at=None,
+                updated_at=_iso(now),
+                resolution=resolution,
+            )
+            entry.pop("delivery_event", None)
+            if entry.get("alert_status") in ("pending", "rate_deferred"):
+                entry["alert_status"] = "suppressed"
+
         def emit_alert(fid: str):
             entry = entries.get(fid)
             if not entry or entry.get("alert_status") != "pending":
                 return
             seat = entry["seat"]
-            topic = str(entry["event"].get("topic") or "")
-            if (_uses_larry_webhook(seat, seats_cfg.get(seat), config)
-                    or topic.startswith("alert.") or entry["event"].get("actor") == "bus-router"):
+            if _is_alert_suppressed(seat, seats_cfg.get(seat), entry["event"]):
                 entry["alert_status"] = "suppressed"
                 save_failed()
                 return
-            alert_key = "router-failure-" + hashlib.sha256(fid.encode("utf-8")).hexdigest()[:24]
+            suffix = str(entry.get("alert_key_suffix") or "").strip()
+            raw_key = f"{fid}::{suffix}" if suffix else fid
+            alert_key = "router-failure-" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
             if alert_key in failed["alerted"]:
                 entry["alert_status"] = "sent"
                 save_failed()
                 return
+            custom_note = str(entry.get("alert_note") or "").strip()
+            note = custom_note or (
+                f"Agent-bus delivery to {seat} failed for {entry['event_key']}; "
+                f"{entry['status']}. See state/router/failed.json."
+            )
             alert = {
                 "key": alert_key,
                 "refs": {
@@ -1085,9 +1178,7 @@ def route_pending(
                     "status": entry["status"],
                     "hop": 1,
                 },
-                "note": _redact(
-                    f"Agent-bus delivery to {seat} failed for {entry['event_key']}; "
-                    f"{entry['status']}. See state/router/failed.json.", config)[:400],
+                "note": _redact(note, config)[:400],
             }
             try:
                 (publish_alert or _default_publish_alert)(root, alert)
@@ -1099,6 +1190,35 @@ def route_pending(
             failed["alerted"].append(alert_key)
             failed["alerted"] = failed["alerted"][-2000:]
             save_failed()
+
+        def _is_pcc_new_bug_event(ev: dict[str, Any], key: str) -> bool:
+            return (
+                ev.get("topic") == "pcc.bug_reported"
+                and key.startswith("pcc-bug-")
+                and key.endswith("-new")
+            )
+
+        def _load_pcc_bugs() -> dict[str, Any]:
+            bugs = _load_json(root / "state" / "pcc_bugs.json", {}).get("bugs")
+            return bugs if isinstance(bugs, dict) else {}
+
+        def _pcc_bug_guard(ev: dict[str, Any], key: str, attempts: int) -> tuple[str | None, str]:
+            if not _is_pcc_new_bug_event(ev, key):
+                return None, ""
+            bug_id = str((ev.get("refs") or {}).get("bug_id") or "")
+            if not bug_id and key.startswith("pcc-bug-") and key.endswith("-new"):
+                bug_id = key[len("pcc-bug-"):-len("-new")]
+            bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+            bug_status = str(bug_row.get("status") or "") if isinstance(bug_row, dict) else ""
+            if bug_status in ("fixed", "wontfix", "duplicate"):
+                return "resolve", f"pcc_bug_{bug_status}"
+            if bug_status == "triaged" and attempts > 0:
+                return "resolve", "pcc_bug_triaged_blocked"
+            if bug_status == "in_progress":
+                if attempts == 0:
+                    return "resolve", "pcc_bug_in_progress_external"
+                return "dead_letter_stranded", bug_id
+            return None, ""
 
         def record_failure(ev, key, seat, res):
             fid = f"{key}::{seat}"
@@ -1122,6 +1242,15 @@ def route_pending(
                 or str(ev.get("topic", "")).startswith("alert.")
                 or ev.get("actor") == "bus-router"
             )
+            last_error = _redact(res.detail, config)
+            if _is_pcc_new_bug_event(ev, key) and res.uncertain:
+                bug_id = str(refs.get("bug_id") or "")
+                bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+                if isinstance(bug_row, dict) and bug_row.get("status") == "in_progress":
+                    last_error += (
+                        f" [bug is in_progress — likely stranded mid-fix; inspect worktree "
+                        f"fix/{bug_id} and resume or triage --force]"
+                    )
             delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
             entries[fid] = {
                 "event_key": key,
@@ -1129,7 +1258,7 @@ def route_pending(
                 "attempts": attempts,
                 "max_attempts": limit,
                 "next_retry_at": None if dead else _iso(now + delay),
-                "last_error": _redact(res.detail, config)[:1200],
+                "last_error": last_error[:1200],
                 "adapter_trace": res.adapter_trace,
                 "event": summary,
                 "delivery_event": clean,
@@ -1164,37 +1293,84 @@ def route_pending(
 
         attempted: set[str] = set()
         for fid, entry in list(entries.items()):
-            if entry.get("status") != "retrying":
-                continue
             seat = entry["seat"]
             key = entry["event_key"]
-            ev = dict(entry.get("delivery_event") or {})
+            ev = dict(entry.get("delivery_event") or entry.get("event") or {})
             seat_cfg = seats_cfg.get(seat)
             adapter = adapter_chain(seat_cfg)[0][0] if seat_cfg else ""
+            if entry.get("status") == "dead_letter":
+                if _is_pcc_new_bug_event(ev, key):
+                    bug_id = str((ev.get("refs") or {}).get("bug_id") or key[len("pcc-bug-"):-len("-new")])
+                    bug_row = _load_pcc_bugs().get(bug_id) if bug_id else None
+                    bug_status = str(bug_row.get("status") or "") if isinstance(bug_row, dict) else ""
+                    if bug_status in ("fixed", "wontfix", "duplicate"):
+                        resolution = f"pcc_bug_{bug_status}_after_dead_letter"
+                        if dry_run:
+                            results.append(DeliveryResult(
+                                seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                                detail=f"would reconcile dead_letter ({resolution})",
+                            ))
+                        else:
+                            _resolve_entry(entry, resolution)
+                            save_failed()
+                continue
+            if entry.get("status") != "retrying":
+                continue
+            ev = dict(entry.get("delivery_event") or {})
             wid = (ev.get("refs") or {}).get("work_id")
             done = ev.get("topic") == "work.owed" and wid and str(wid) in completed
             if fid in delivered_keys or done:
                 if not dry_run:
-                    entry.update(status="resolved", next_retry_at=None, updated_at=_iso(now),
-                                 resolution="already delivered" if fid in delivered_keys else "work.done")
-                    entry.pop("delivery_event", None)
-                    if entry.get("alert_status") in ("pending", "rate_deferred"):
-                        entry["alert_status"] = "suppressed"
+                    _resolve_entry(entry, "already delivered" if fid in delivered_keys else "work.done")
                     save_failed()
                 continue
             if _epoch(entry.get("next_retry_at")) > now:
                 continue
             if not seat_cfg or seat not in resolve_targets(ev, config, catalog=catalog):
                 if not dry_run:
-                    suppressed = (
-                        _uses_larry_webhook(seat, seat_cfg, config)
-                        or str(ev.get("topic", "")).startswith("alert.")
-                        or ev.get("actor") == "bus-router"
-                    )
                     if entry.get("alert_status") in (None, "rate_deferred"):
-                        entry["alert_status"] = "suppressed" if suppressed else "pending"
+                        entry["alert_status"] = "suppressed" if _is_alert_suppressed(seat, seat_cfg, ev) else "pending"
                     entry.update(status="dead_letter", next_retry_at=None, updated_at=_iso(now),
                                  last_error="seat or route no longer eligible in router config")
+                    save_failed()
+                    emit_alert(fid)
+                continue
+            guard_action, guard_detail = _pcc_bug_guard(ev, key, int(entry.get("attempts") or 0))
+            if guard_action == "resolve":
+                if dry_run:
+                    results.append(DeliveryResult(
+                        seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                        detail=f"would resolve retry ({guard_detail})",
+                    ))
+                else:
+                    _resolve_entry(entry, guard_detail)
+                    save_failed()
+                continue
+            if guard_action == "dead_letter_stranded":
+                bug_id = guard_detail
+                if dry_run:
+                    results.append(DeliveryResult(
+                        seat=seat, event_key=key, adapter=adapter, status="dry_run",
+                        detail=f"would dead_letter stranded in_progress {bug_id}",
+                    ))
+                else:
+                    entry.update(
+                        status="dead_letter",
+                        next_retry_at=None,
+                        updated_at=_iso(now),
+                        last_error=(
+                            f"prior attempt failed after claiming {bug_id} in_progress; "
+                            f"manual resume required (inspect worktree fix/{bug_id} and triage --force)"
+                        ),
+                        alert_key_suffix="stranded",
+                        alert_note=_redact(
+                            f"Stranded PCC bug {bug_id} (stranded_in_progress) for {seat} ({key}): "
+                            f"prior attempt failed after claiming; manual resume required. "
+                            f"See state/router/failed.json.",
+                            config,
+                        )[:400],
+                        alert_status="suppressed" if _is_alert_suppressed(seat, seat_cfg, ev) else "pending",
+                    )
                     save_failed()
                     emit_alert(fid)
                 continue
@@ -1206,6 +1382,8 @@ def route_pending(
             attempted.add(fid)
             res = deliver_to_seat(ev, seat, seat_cfg, config=config, dry_run=dry_run,
                                   http_post=http_post, run_cmd=run_cmd)
+            if now_epoch is None:
+                now = time.time()
             results.append(res)
             if dry_run:
                 continue
@@ -1243,6 +1421,20 @@ def route_pending(
                     continue
                 if hop >= max_hops:
                     results.append(DeliveryResult(seat=seat, event_key=key, adapter=first_adapter, status="skipped_hop", detail=f"hop={hop} >= {max_hops}"))
+                    continue
+                guard_action, guard_detail = _pcc_bug_guard(ev, key, 0)
+                if guard_action == "resolve":
+                    if dry_run:
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter=first_adapter, status="dry_run",
+                            detail=f"would skip new event ({guard_detail})",
+                        ))
+                    else:
+                        delivered_keys[dedupe_id] = _iso(now)
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter=first_adapter, status="skipped_dupe",
+                            detail=guard_detail,
+                        ))
                     continue
 
                 wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
@@ -1286,6 +1478,8 @@ def route_pending(
 
                 res = deliver_to_seat(ev, seat, seats_cfg[seat], config=config, dry_run=dry_run,
                                       http_post=http_post, run_cmd=run_cmd)
+                if now_epoch is None:
+                    now = time.time()
                 results.append(res)
                 if not dry_run and res.status == "delivered":
                     mark_delivered(dedupe_id, seat, wakes)
@@ -1374,6 +1568,15 @@ def lint_config_detailed(
                     warnings.append(f"seat {seat!r} (agy_http): missing env var {addr_env}")
                 if not str(env.get(csrf_env, "")).strip():
                     warnings.append(f"seat {seat!r} (agy_http): missing env var {csrf_env}")
+            elif ad_name in ("cli_oneshot", "command"):
+                if "uncertain_exit_codes" in ad_cfg:
+                    uc = ad_cfg.get("uncertain_exit_codes")
+                    if not isinstance(uc, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in uc):
+                        errors.append(f"seat {seat!r} ({ad_name}): uncertain_exit_codes must be a list of ints")
+                if "uncertain_markers" in ad_cfg:
+                    um = ad_cfg.get("uncertain_markers")
+                    if not isinstance(um, list) or not all(isinstance(x, str) and x.strip() for x in um):
+                        errors.append(f"seat {seat!r} ({ad_name}): uncertain_markers must be a list of non-empty strings")
     return errors, warnings
 
 

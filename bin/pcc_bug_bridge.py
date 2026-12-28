@@ -387,6 +387,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         for bid, row in bugs.items():
             if (
                 isinstance(row, dict)
+                and row.get("source") == "internal_agent"
                 and row.get("fingerprint") == fingerprint
                 and row.get("status") in ("new", "triaged", "in_progress", "fixed")
             ):
@@ -398,15 +399,13 @@ def cmd_report(args: argparse.Namespace) -> int:
             next_occ = int(existing_row.get("occurrences") or 1) + 1
             prev_status = str(existing_row.get("status") or "new")
             bump_status = "new" if prev_status == "fixed" else prev_status
-            bump_source = str(existing_row.get("source") or "internal_agent")
-            key_prefix = "pcc-bug" if bump_source == "internal_agent" else "pcc-ext"
             bump_refs: dict[str, Any] = {
                 "bug_id": existing_id,
                 "severity": str(existing_row.get("severity") or args.severity),
                 "component": str(existing_row.get("component") or args.component),
                 "title": str(existing_row.get("title") or title_clean),
                 "status": bump_status,
-                "source": bump_source,
+                "source": "internal_agent",
                 "occurrences": next_occ,
             }
             for field in (
@@ -425,7 +424,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             res = _publish_event(
                 root,
                 actor="pcc-bug-bridge",
-                key=f"{key_prefix}-{existing_id}-occ-{next_occ}",
+                key=f"pcc-bug-{existing_id}-occ-{next_occ}",
                 refs=bump_refs,
                 note=f"Duplicate report by {args.actor} for {existing_id} (occ={next_occ})"[:400],
             )
@@ -533,9 +532,32 @@ def cmd_triage(args: argparse.Namespace) -> int:
             )
             return 2
 
+        target_severity = args.severity or str(existing.get("severity") or "medium")
+        if (
+            not args.force
+            and existing.get("status") == args.status
+            and existing.get("severity") == target_severity
+            and (not args.pr or existing.get("pr") == args.pr)
+            and (not args.github_issue or existing.get("github_issue") == args.github_issue)
+            and (not args.work_id or existing.get("work_id") == args.work_id)
+            and (not args.note or existing.get("note") == args.note[:400])
+        ):
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "bug_id": args.bug_id,
+                        "status": args.status,
+                        "publish_status": "unchanged",
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
         refs: dict[str, Any] = {
             "bug_id": args.bug_id,
-            "severity": args.severity or str(existing.get("severity") or "medium"),
+            "severity": target_severity,
             "component": str(existing.get("component") or "other"),
             "title": str(existing.get("title") or ""),
             "status": args.status,
@@ -557,8 +579,15 @@ def cmd_triage(args: argparse.Namespace) -> int:
         tag = f"{args.bug_id}-{args.status}"
         if args.pr:
             tag += f"-{hashlib.sha256(args.pr.encode()).hexdigest()[:6]}"
+        tag += f"-{secrets.token_hex(3)}"
         note = (args.note or f"Triage by {args.actor}: {args.bug_id} -> {args.status}")[:400]
         res = _publish_event(root, actor="pcc-bug-bridge", key=f"pcc-triage-{tag}", refs=refs, note=note)
+    if res.get("status") != "published":
+        print(
+            f"error: triage publish for {args.bug_id!r} returned status={res.get('status')!r}",
+            file=sys.stderr,
+        )
+        return 1
     print(
         json.dumps(
             {
