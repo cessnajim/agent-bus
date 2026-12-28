@@ -1683,7 +1683,10 @@ def test_detached_cli_oneshot_releases_lock_and_reconciles_success_and_uncertain
         "updated_at": "2020-01-01T00:00:00+00:00",
         "alert_status": "suppressed",
     }
-    (router_dir / "failed.json").write_text(json.dumps(failed_to2))
+    import router_store  # noqa: E402
+    store = router_store.RouterStore(router_dir)
+    cur_s, del_s, _, _ = store.load_state(dry_run=True)
+    store.save_state(cursor=cur_s, delivered=del_s, failed=failed_to2)
     alerts_v: list[dict] = []
     bus_router.route_pending(
         root,

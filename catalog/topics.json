@@ -1447,7 +1447,11 @@
         "pr",
         "receipt_sha256",
         "report_path",
-        "triaged_by"
+        "triaged_by",
+        "action",
+        "hop",
+        "lease_owner",
+        "lease_expires_at"
       ],
       "ref_enums": {
         "severity": [
@@ -1469,6 +1473,12 @@
           "external_cli",
           "internal_agent",
           "desktop_ui"
+        ],
+        "action": [
+          "reported",
+          "reopened",
+          "bumped",
+          "triage_update"
         ]
       },
       "state_file": "pcc_bugs",

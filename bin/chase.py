@@ -655,7 +655,11 @@ def apply_pcc_bug_row(cur: dict, refs: dict, event: dict, key: str, actor: str) 
     except (TypeError, ValueError):
         new_occ = 1
 
-    is_occ_bump = key.startswith(f"pcc-bug-{bid}-occ-") or key.startswith(f"pcc-ext-{bid}-occ-")
+    is_occ_bump = (
+        refs.get("action") in ("reopened", "bumped")
+        or key.startswith(f"pcc-bug-{bid}-occ-")
+        or key.startswith(f"pcc-ext-{bid}-occ-")
+    )
     prev_status = str(prev.get("status") or "") if prev else ""
     if prev and is_occ_bump and prev_status == "fixed":
         # Recurrence after a fix reopens the bug so real regressions are never swallowed.
@@ -687,6 +691,15 @@ def apply_pcc_bug_row(cur: dict, refs: dict, event: dict, key: str, actor: str) 
             row[field] = refs[field]
         elif prev.get(field) not in (None, ""):
             row[field] = prev[field]
+    if status == "in_progress":
+        for lfield in ("lease_owner", "lease_expires_at"):
+            if refs.get(lfield) not in (None, ""):
+                row[lfield] = refs[lfield]
+            elif prev.get(lfield) not in (None, ""):
+                row[lfield] = prev[lfield]
+    else:
+        row.pop("lease_owner", None)
+        row.pop("lease_expires_at", None)
     if event.get("note"):
         row["note"] = event["note"]
     elif prev.get("note"):

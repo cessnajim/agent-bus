@@ -12,9 +12,11 @@ import argparse
 import fcntl
 import json
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 # bin/ is not a package; chase.py sits beside this script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -67,11 +69,24 @@ def load_state(path: Path) -> dict:
         raise SystemExit(f"corrupt state file: {path}: {e}") from e
 
 
+class PublishError(RuntimeError):
+    """Structured error raised by publish_event() for in-process callers."""
+
+    def __init__(self, message: str, *, exit_code: int = 1, payload: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+        self.payload = payload
+
+
 def atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    tmp = path.with_suffix(f".json.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def resolve_topic(topics: dict, topic: str):
@@ -84,42 +99,55 @@ def resolve_topic(topics: dict, topic: str):
     return None
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--topic", required=True)
-    ap.add_argument("--actor", required=True)
-    ap.add_argument("--key", required=True)
-    ap.add_argument("--ref", action="append", default=[])
-    ap.add_argument("--delta", action="append", default=[])
-    ap.add_argument("--note", default="")
-    ap.add_argument(
-        "--force",
-        action="store_true",
-        help=(
-            "fte.submit only: publish even though an earlier fte.submit has the same "
-            "company+source_id or ATS job URL. Use only for a genuine reapply "
-            "(new req reposted under the same id, recruiter asked Jim to reapply) "
-            "and say why in --note; the event is stamped reapply=true."
-        ),
-    )
-    args = ap.parse_args()
-    if args.force and args.topic != "fte.submit":
-        raise SystemExit("--force only applies to --topic fte.submit")
-    if args.force and not args.note.strip():
-        raise SystemExit("--force needs --note explaining the genuine reapply")
+def _normalize_ref_value(value: Any) -> Any:
+    """Match CLI parse_kv() coercion so in-process and CLI callers emit identical types."""
+    if isinstance(value, str):
+        if value.isdigit():
+            return int(value)
+        low = value.lower()
+        if low in ("true", "false"):
+            return low == "true"
+    return value
 
-    if args.note and len(args.note) > NOTE_MAX:
-        raise SystemExit(f"note is {len(args.note)} chars; max {NOTE_MAX}")
 
-    catalog = json.loads(CATALOG.read_text())
+def publish_event(
+    *,
+    topic: str,
+    actor: str,
+    key: str,
+    refs: dict[str, Any] | None = None,
+    delta: dict[str, Any] | None = None,
+    note: str = "",
+    force: bool = False,
+    root: Path | None = None,
+    skip_hooks: bool | None = None,
+) -> dict[str, Any]:
+    """Publish one event directly in-process (same locking & validation as the CLI)."""
+    bus_dir = Path(root).expanduser().resolve() if root is not None else chase.bus_root()
+    catalog_path = bus_dir / "catalog" / "topics.json"
+    events_dir = bus_dir / "events"
+    state_dir = bus_dir / "state"
+    lock_path = bus_dir / ".publish.lock"
+
+    if force and topic != "fte.submit":
+        raise PublishError("--force only applies to --topic fte.submit", exit_code=2)
+    if force and not note.strip():
+        raise PublishError("--force needs --note explaining the genuine reapply", exit_code=2)
+    if note and len(note) > NOTE_MAX:
+        raise PublishError(f"note is {len(note)} chars; max {NOTE_MAX}", exit_code=2)
+
+    catalog = json.loads(catalog_path.read_text())
     topics = catalog["topics"]
     # 2026-10-23: one spelling per agent so coverage/chase can count by actor
     # (fte-apply vs FTE Apply, investment vs Investment split the log before).
-    args.actor = buscov.canonical_actor(args.actor, catalog)
-    meta = resolve_topic(topics, args.topic)
+    canon_actor = buscov.canonical_actor(actor, catalog)
+    meta = resolve_topic(topics, topic)
     if meta is None:
-        raise SystemExit(f"unknown topic {args.topic!r}. known: {', '.join(sorted(topics))}")
-    refs = parse_kv(args.ref)
+        raise PublishError(f"unknown topic {topic!r}. known: {', '.join(sorted(topics))}", exit_code=2)
+
+    refs_clean: dict[str, Any] = {
+        k: _normalize_ref_value(v) for k, v in (refs or {}).items() if v is not None
+    }
     parent_hop_raw = os.environ.get("AGENT_BUS_PARENT_HOP", "").strip()
     if parent_hop_raw:
         try:
@@ -129,50 +157,53 @@ def main() -> int:
         if parent_hop >= 0:
             min_hop = parent_hop + 1
             try:
-                explicit_hop = int(refs["hop"]) if "hop" in refs else -1
+                explicit_hop = int(refs_clean["hop"]) if "hop" in refs_clean else -1
             except (TypeError, ValueError):
                 explicit_hop = -1
-            refs["hop"] = max(explicit_hop, min_hop)
-    must_act = chase.resolve_must_act(meta, refs, args.actor)
+            refs_clean["hop"] = max(explicit_hop, min_hop)
+
+    must_act = chase.resolve_must_act(meta, refs_clean, canon_actor)
     pull_list = chase.pull_only(meta, must_act)
-    missing = [r for r in meta.get("required_refs", []) if r not in refs]
+    missing = [r for r in meta.get("required_refs", []) if r not in refs_clean]
     if missing:
-        raise SystemExit(f"missing required refs: {', '.join(missing)}")
+        raise PublishError(f"missing required refs: {', '.join(missing)}", exit_code=2)
     enums = meta.get("ref_enums") or {}
-    for key, allowed in enums.items():
-        if key not in refs:
+    for ref_key, allowed in enums.items():
+        if ref_key not in refs_clean:
             continue
-        value = str(refs.get(key))
+        value = str(refs_clean.get(ref_key))
         allowed_s = [str(v) for v in allowed]
         if value not in allowed_s:
-            raise SystemExit(
-                f"invalid {key}={value!r} for {args.topic}; allowed: {', '.join(allowed_s)}"
+            raise PublishError(
+                f"invalid {ref_key}={value!r} for {topic}; allowed: {', '.join(allowed_s)}",
+                exit_code=2,
             )
 
-    event = {
-        "topic": args.topic,
+    delta_clean: dict[str, Any] = dict(delta or {})
+    event: dict[str, Any] = {
+        "topic": topic,
         "ts": None,
-        "idempotency_key": args.key,
-        "actor": args.actor,
-        "refs": refs,
-        "state_delta": parse_kv(args.delta),
+        "idempotency_key": key,
+        "actor": canon_actor,
+        "refs": refs_clean,
+        "state_delta": delta_clean,
     }
-    if args.note:
-        event["note"] = args.note
+    if note:
+        event["note"] = note
 
-    EVENTS.mkdir(parents=True, exist_ok=True)
+    events_dir.mkdir(parents=True, exist_ok=True)
     state_name = meta.get("state_file")
-    state_path = (STATE / f"{state_name}.json") if state_name else None
+    state_path = (state_dir / f"{state_name}.json") if state_name else None
     submitted_floor = None
     submitted_stored = None
     debounce_warn = None
-    parks_autoclosed = []
+    parks_autoclosed: list[str] = []
     parks_autoclose_error = None
     chase_cleared: list[str] = []
     result_chase_error = None
 
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK.open("a") as lockf:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lockf:
         fcntl.flock(lockf, fcntl.LOCK_EX)
         try:
             # Stamp ts only after the lock is held so event order matches
@@ -180,20 +211,22 @@ def main() -> int:
             now = chase.bus_now()
             event["ts"] = now.isoformat(timespec="seconds")
             day = now.date().isoformat()
-            path = EVENTS / f"{day}.jsonl"
-            prior = load_day_events(path)
+            path = events_dir / f"{day}.jsonl"
+            try:
+                prior = load_day_events(path)
+            except SystemExit as exc:
+                raise PublishError(str(exc), exit_code=1) from exc
             for prev in prior:
-                if prev.get("idempotency_key") == args.key and prev.get("topic") == args.topic:
-                    print(json.dumps({"status": "duplicate", "path": str(path), "event": prev}, indent=2))
-                    return 0
+                if prev.get("idempotency_key") == key and prev.get("topic") == topic:
+                    return {"status": "duplicate", "path": str(path), "event": prev}
 
             # Duplicate-submit guard: same company+source_id or job URL in ANY
             # day file. Runs under the publish lock so two racing agents cannot
             # both land the same application.
-            if args.topic == "fte.submit":
-                dupes = chase.find_duplicate_submits(EVENTS, refs)
-                if dupes and not args.force:
-                    print(json.dumps({
+            if topic == "fte.submit":
+                dupes = chase.find_duplicate_submits(events_dir, refs_clean)
+                if dupes and not force:
+                    payload = {
                         "status": "duplicate_submit",
                         "duplicate": True,
                         "published": False,
@@ -204,40 +237,43 @@ def main() -> int:
                         ),
                         "prior": dupes,
                         "event": event,
-                    }, indent=2, ensure_ascii=False))
-                    return 3
+                    }
+                    raise PublishError(payload["message"], exit_code=3, payload=payload)
                 if dupes:
                     event["reapply"] = True
                     event["duplicate_of"] = [d.get("idempotency_key") for d in dupes]
 
             # Fail closed on corrupt state BEFORE appending the event.
-            cur = load_state(state_path) if state_path else None
+            try:
+                cur = load_state(state_path) if state_path else None
+            except SystemExit as exc:
+                raise PublishError(str(exc), exit_code=1) from exc
 
             # --delta/--ref submitted is the absolute count for the day, not +1.
             # Floor the snapshot at today's fte.submit ledger so a second
             # submitted=1 cannot leave state stuck at 1. Jsonl keeps the claim.
             # Ledger counts by PT day of ts (legacy Eastern-filed events normalized on read).
-            ledger = sum(1 for prev in chase.events_for_bus_day(EVENTS, day) if prev.get("topic") == "fte.submit")
-            if args.topic == "fte.submit":
+            ledger = sum(1 for prev in chase.events_for_bus_day(events_dir, day) if prev.get("topic") == "fte.submit")
+            if topic == "fte.submit":
                 ledger += 1
-            writes_submitted = "submitted" in refs or "submitted" in event["state_delta"]
-            if state_name == "ws" and (args.topic == "fte.submit" or writes_submitted):
-                claimed = event["state_delta"].get("submitted", refs.get("submitted"))
+            writes_submitted = "submitted" in refs_clean or "submitted" in delta_clean
+            if state_name == "ws" and (topic == "fte.submit" or writes_submitted):
+                claimed = delta_clean.get("submitted", refs_clean.get("submitted"))
                 stored, adjusted = chase.submitted_floor(claimed, ledger)
                 submitted_stored = stored
                 if adjusted:
                     submitted_floor = {"claimed": claimed, "ledger": ledger, "stored": stored}
 
-            if args.topic == "ws.short_of_target":
+            if topic == "ws.short_of_target":
                 debounce = chase.debounce_minutes(
                     meta.get("chase") or {},
                     catalog.get("follow_through") or {},
                 )
                 debounce_warn = chase.short_republish_warning(
-                    prior, refs, event["state_delta"], debounce, now
+                    prior, refs_clean, delta_clean, debounce, now
                 )
                 if debounce_warn:
-                    print(json.dumps({
+                    return {
                         "status": "debounced",
                         "path": str(path),
                         "chase_block": debounce_warn,
@@ -246,8 +282,7 @@ def main() -> int:
                         "pull_only": pull_list,
                         "done_means": meta.get("done_means"),
                         "event": event,
-                    }, indent=2, ensure_ascii=False))
-                    return 0
+                    }
 
             with path.open("a") as f:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -260,63 +295,64 @@ def main() -> int:
                 if state_name == "ws":
                     st = cur.setdefault("state", {})
                     if st.get("date") and st.get("date") != day:
-                        cur["state"] = {"date": day, "submitted": 0,
-                                        "target": 3, "short": 0}  # Jim 2026-10-30: 2-3 strong-fit/weekday (was 6)
+                        cur["state"] = {"date": day, "submitted": 0, "target": 3, "short": 0}  # Jim 2026-10-30: 2-3 strong-fit/weekday (was 6)
                         cur["date"] = day
                         cur["submitted"] = 0
                 # topic / last_key / updated_at / last_actor = last event on this file.
                 # refs = last event only (jsonl is the audit; no bag merge across topics).
                 # Hand fields outside this merge stay until updated in the same turn as publish.
                 cur.update({
-                    "topic": args.topic,
+                    "topic": topic,
                     "updated_at": event["ts"],
-                    "last_key": args.key,
-                    "last_actor": args.actor,
-                    "refs": refs,
+                    "last_key": key,
+                    "last_actor": canon_actor,
+                    "refs": refs_clean,
                 })
-                cur.setdefault("state", {}).update(event["state_delta"])
+                cur.setdefault("state", {}).update(delta_clean)
                 # Catalant pitch clock (2026-10-23 optimize): state.submitted_at went
                 # stale on 10/20 and 10/22 when pitch publishes carried no state_delta.
-                if args.topic == "catalant.pitch_submitted" and "submitted_at" not in event["state_delta"]:
+                if topic == "catalant.pitch_submitted" and "submitted_at" not in delta_clean:
                     st = cur.setdefault("state", {})
                     st["submitted_at"] = event["ts"]
-                    if refs.get("opportunity_id"):
-                        st["last_opportunity_id"] = refs["opportunity_id"]
+                    if refs_clean.get("opportunity_id"):
+                        st["last_opportunity_id"] = refs_clean["opportunity_id"]
                 # Top-level mirrors: refs first, then state_delta so delta wins on conflict.
                 for k in ("submitted", "target", "date", "holds", "submitted_on_count", "email", "band"):
-                    if k in refs:
-                        cur[k] = refs[k]
-                    if k in event["state_delta"]:
-                        cur[k] = event["state_delta"][k]
+                    if k in refs_clean:
+                        cur[k] = refs_clean[k]
+                    if k in delta_clean:
+                        cur[k] = delta_clean[k]
                 if submitted_stored is not None:
                     cur["submitted"] = submitted_stored
                     cur.setdefault("state", {})["submitted"] = submitted_stored
                 # Parks: open/cleared rows keyed by source_id or item_id.
                 if state_name == "parks":
-                    chase.apply_parks_row(cur, refs, event, args.key, args.actor)
+                    chase.apply_parks_row(cur, refs_clean, event, key, canon_actor)
                 if state_name == "pcc_bugs":
-                    chase.apply_pcc_bug_row(cur, refs, event, args.key, args.actor)
-                if args.topic == "chase.owed" and refs.get("stall_id") is not None:
-                    chase.apply_owed_row(cur, refs, event, args.key, args.actor)
+                    chase.apply_pcc_bug_row(cur, refs_clean, event, key, canon_actor)
+                if topic == "chase.owed" and refs_clean.get("stall_id") is not None:
+                    chase.apply_owed_row(cur, refs_clean, event, key, canon_actor)
                 atomic_write_json(state_path, cur)
 
             # fte.submit resolves any matching open park (2026-10-20 optimize:
             # Care Access + 4MP stayed "open" after submit on 10/19).
-            if args.topic == "fte.submit":
-                parks_path = STATE / "parks.json"
+            if topic == "fte.submit":
+                parks_path = state_dir / "parks.json"
                 try:
                     parks_cur = load_state(parks_path) if parks_path.exists() else None
                 except SystemExit as exc:
                     parks_cur = None
                     parks_autoclose_error = str(exc)
                 if isinstance(parks_cur, dict):
-                    parks_autoclosed = chase.autoclose_parks_for_submit(parks_cur, refs, event, args.key, args.actor)
+                    parks_autoclosed = chase.autoclose_parks_for_submit(
+                        parks_cur, refs_clean, event, key, canon_actor
+                    )
                     if parks_autoclosed:
                         parks_cur["updated_at"] = event["ts"]
                         atomic_write_json(parks_path, parks_cur)
 
-            if args.topic != "chase.owed":
-                owed_path = STATE / "owed.json"
+            if topic != "chase.owed":
+                owed_path = state_dir / "owed.json"
                 try:
                     owed = load_state(owed_path) if owed_path.exists() else {}
                 except SystemExit as exc:
@@ -336,12 +372,12 @@ def main() -> int:
                             if isinstance(row, dict) and row.get("status") == "open"
                         )
                         owed["updated_at"] = event["ts"]
-                        owed["last_proof_topic"] = args.topic
+                        owed["last_proof_topic"] = topic
                         atomic_write_json(owed_path, owed)
         finally:
             fcntl.flock(lockf, fcntl.LOCK_UN)
 
-    result = {
+    result: dict[str, Any] = {
         "status": "published",
         "path": str(path),
         "subscribers": meta.get("subscribers", []),
@@ -366,16 +402,57 @@ def main() -> int:
 
     # Post-publish hooks (non-duplicate only). Failures are reported but do not
     # roll back the bus event — publish still exits 0.
-    if args.topic == "fte.submit" and os.environ.get("AGENT_BUS_SKIP_HOOKS") != "1":
-        result["hooks"] = {"ge_sync": run_ge_sync_hook(event)}
+    should_skip_hooks = (os.environ.get("AGENT_BUS_SKIP_HOOKS") == "1") if skip_hooks is None else bool(skip_hooks)
+    if topic == "fte.submit" and not should_skip_hooks:
+        result["hooks"] = {"ge_sync": run_ge_sync_hook(event, root=bus_dir)}
+
+    return result
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--topic", required=True)
+    ap.add_argument("--actor", required=True)
+    ap.add_argument("--key", required=True)
+    ap.add_argument("--ref", action="append", default=[])
+    ap.add_argument("--delta", action="append", default=[])
+    ap.add_argument("--note", default="")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "fte.submit only: publish even though an earlier fte.submit has the same "
+            "company+source_id or ATS job URL. Use only for a genuine reapply "
+            "(new req reposted under the same id, recruiter asked Jim to reapply) "
+            "and say why in --note; the event is stamped reapply=true."
+        ),
+    )
+    args = ap.parse_args()
+    try:
+        result = publish_event(
+            topic=args.topic,
+            actor=args.actor,
+            key=args.key,
+            refs=parse_kv(args.ref),
+            delta=parse_kv(args.delta),
+            note=args.note,
+            force=args.force,
+            root=ROOT,
+        )
+    except PublishError as exc:
+        if exc.payload is not None:
+            print(json.dumps(exc.payload, indent=2, ensure_ascii=False))
+            return exc.exit_code
+        raise SystemExit(str(exc)) from exc
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
-def run_ge_sync_hook(event: dict) -> dict:
+def run_ge_sync_hook(event: dict, *, root: Path | None = None) -> dict:
     """Invoke GE tracker+canvas sync for a fresh fte.submit. Never raises."""
-    hook = ROOT / "bin" / "ge_sync_from_fte_submit.py"
+    base = root if root is not None else ROOT
+    hook = base / "bin" / "ge_sync_from_fte_submit.py"
     if not hook.exists():
         return {"status": "error", "error": f"hook missing: {hook}"}
     try:
@@ -385,7 +462,7 @@ def run_ge_sync_hook(event: dict) -> dict:
             capture_output=True,
             text=True,
             timeout=180,
-            cwd=str(ROOT),
+            cwd=str(base),
         )
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
