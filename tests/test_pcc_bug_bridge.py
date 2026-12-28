@@ -1914,3 +1914,246 @@ def test_detached_launch_failure_cleans_up_job_file_and_retries(tmp_path: Path, 
     entry = failed["entries"]["launch-fail-1::Antigravity"]
     assert entry["status"] == "retrying"
     assert "unit failed" in entry["last_error"]
+
+
+def test_corrupt_state_quarantined_enum_publishes_via_publish_py(tmp_path: Path) -> None:
+    root = _make_bus_sandbox(tmp_path)
+    env = dict(os.environ, AGENT_BUS_ROOT=str(root))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(root / "bin" / "publish.py"),
+            "--topic",
+            "alert.router_delivery_failed",
+            "--actor",
+            "bus-router",
+            "--key",
+            "router-corrupt-test-1",
+            "--ref=event_key=failed.json.corrupt-1",
+            "--ref=seat=bus-router",
+            "--ref=attempts=1",
+            "--ref=status=corrupt_state_quarantined",
+            "--ref=hop=1",
+            "--note=quarantined corrupt failure state",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+    out = json.loads(proc.stdout)
+    assert out["status"] == "published"
+
+
+def test_detached_systemd_run_flags_and_link_level_timeout_deadline(tmp_path: Path, monkeypatch) -> None:
+    import subprocess as sp
+    import bus_router  # noqa: E402
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(list(cmd))
+        return sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(sp, "run", _fake_run)
+    root = _make_bus_sandbox(tmp_path)
+    meta = bus_router._launch_detached_cli(
+        root,
+        "gap-a::Antigravity",
+        ["echo", "hi"],
+        None,
+        None,
+        960,
+        {"AGENT_BUS_ROOT": str(root)},
+        {"detach": True, "detach_mode": "systemd_run"},
+        config_path="/tmp/router.json",
+    )
+    assert meta["timeout"] == 960
+    assert captured_cmds, "expected systemd-run invocation"
+    cmd = captured_cmds[0]
+    assert "--property=RuntimeMaxSec=1050" in cmd
+    assert "--property=Nice=10" in cmd
+    job_doc = json.loads(Path(meta["job_path"]).read_text())
+    assert job_doc["config_path"] == "/tmp/router.json"
+
+    # Per-link overrides helper checks
+    link_cfg = {
+        "timeout": 120,
+        "adapters": [
+            "herdr_pane",
+            {"adapter": "cli_oneshot", "command": ["echo", "ok"], "detach": True, "max_in_flight": 2, "timeout": 960},
+        ],
+    }
+    assert bus_router._seat_detach_enabled(link_cfg) is True
+    assert bus_router._seat_max_in_flight(link_cfg) == 2
+
+    # record_in_flight uses detached_meta['timeout'] (960) over seat_cfg['timeout'] (120)
+    monkeypatch.setattr(
+        bus_router,
+        "_launch_detached_cli",
+        lambda *_a, **_kw: {
+            "job_id": "abc123",
+            "job_path": str(root / "state" / "router" / "runs" / "abc123.job.json"),
+            "result_path": str(root / "state" / "router" / "runs" / "abc123.result.json"),
+            "log_path": str(root / "state" / "router" / "runs" / "abc123.log"),
+            "systemd_unit": "agent-bus-job-abc123",
+            "pid": None,
+            "timeout": 960,
+        },
+    )
+    ev = {
+        "topic": "work.owed",
+        "actor": "admin",
+        "idempotency_key": "gap-a-deadline",
+        "ts": "2026-12-28T00:00:00-08:00",
+        "refs": {"work_id": "gap-a-deadline", "owner": "Antigravity"},
+    }
+    (root / "events" / "2026-12-28.jsonl").write_text(json.dumps(ev) + "\n")
+    now_ts = 1_766_900_000.0
+    bus_router.route_pending(
+        root,
+        {"max_hops": 3, "seats": {"Antigravity": link_cfg}},
+        dry_run=False,
+        now_epoch=now_ts,
+    )
+    failed = json.loads((root / "state" / "router" / "failed.json").read_text())
+    entry = failed["entries"]["gap-a-deadline::Antigravity"]
+    # deadline_at = now + 960 + 60 = now + 1020
+    assert bus_router._epoch(entry["deadline_at"]) == now_ts + 1020
+
+
+def test_run_detached_job_exception_writes_uncertain_rc70(tmp_path: Path, monkeypatch) -> None:
+    import bus_router  # noqa: E402
+
+    result_path = tmp_path / "boom.result.json"
+    job_path = tmp_path / "boom.job.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "job_id": "boom1",
+                "cmd": ["echo", "nope"],
+                "cwd": None,
+                "stdin_text": None,
+                "timeout": 10,
+                "extra_env": {},
+                "log_path": str(tmp_path / "boom.log"),
+                "result_path": str(result_path),
+            }
+        )
+    )
+
+    def _explode(*_args, **_kwargs):
+        raise RuntimeError("synthetic worker crash")
+
+    monkeypatch.setattr(bus_router, "_default_run_cmd", _explode)
+    rc = bus_router.run_detached_job(job_path)
+    assert rc == 70
+    assert result_path.is_file()
+    doc = json.loads(result_path.read_text())
+    assert doc["rc"] == 70
+    assert doc["uncertain"] is True
+    assert "synthetic worker crash" in doc["out"]
+    assert not job_path.exists()
+
+
+def test_max_in_flight_deferred_drains_immediately_when_slot_opens(tmp_path: Path) -> None:
+    import bus_router  # noqa: E402
+
+    root = _make_bus_sandbox(tmp_path)
+    router_dir = root / "state" / "router"
+    router_dir.mkdir(parents=True, exist_ok=True)
+    now_ts = 1_766_900_000.0
+    # Deferred entry whose next_retry_at is 55s in the future, with 0 in_flight jobs.
+    (router_dir / "failed.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "mif-drain-1::Antigravity": {
+                        "event_key": "mif-drain-1",
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": bus_router._iso(now_ts + 55),
+                        "last_error": "deferred by max_in_flight (1/1)",
+                        "adapter_trace": [],
+                        "event": {"topic": "work.owed", "idempotency_key": "mif-drain-1"},
+                        "delivery_event": {
+                            "topic": "work.owed",
+                            "actor": "admin",
+                            "idempotency_key": "mif-drain-1",
+                            "refs": {"work_id": "mif-drain-1", "owner": "Antigravity"},
+                        },
+                        "status": "retrying",
+                        "first_failed_at": bus_router._iso(now_ts - 5),
+                        "updated_at": bus_router._iso(now_ts - 5),
+                        "alert_status": "rate_deferred",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            }
+        )
+    )
+    calls: list[list[str]] = []
+    cfg = {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 5,
+        "seats": {
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["echo", "{prompt}"],
+                "timeout": 10,
+                "detach": True,
+                "max_in_flight": 1,
+            }
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+    res = bus_router.route_pending(
+        root,
+        cfg,
+        dry_run=False,
+        now_epoch=now_ts,
+        run_cmd=lambda cmd, _cwd, _stdin, _to: calls.append(cmd) or (0, "ok"),
+    )
+    assert len(calls) == 1, f"expected immediate drain before next_retry_at; got results={res}"
+    assert any(r.event_key == "mif-drain-1" and r.status == "delivered" for r in res)
+
+
+def test_build_prompt_synced_with_agents_md_and_key_contains() -> None:
+    import bus_router  # noqa: E402
+
+    ev_new = {
+        "topic": "pcc.bug_reported",
+        "actor": "pcc-bug-bridge",
+        "idempotency_key": "pcc-bug-pcc-20261228-abcd1234-new",
+        "refs": {
+            "bug_id": "pcc-20261228-abcd1234",
+            "status": "new",
+            "source": "internal_agent",
+            "severity": "high",
+            "component": "viewer",
+            "report_path": "state/pcc_bugs/reports/pcc-20261228-abcd1234.json",
+        },
+    }
+    prompt = bus_router.build_prompt(ev_new, "Antigravity")
+    assert "python3 -m cad.harness ux-walkthrough" in prompt
+    assert "crates/pcc-ui/**" in prompt
+    assert "cross-repo/API" in prompt
+
+    cfg_contains = {
+        "topic_routes": {
+            "pcc.bug_reported": {
+                "targets": ["Antigravity"],
+                "when_refs": {"status": "new", "source": ["internal_agent"]},
+                "key_prefix": "pcc-bug-pcc-",
+                "key_contains": "-occ-",
+            }
+        },
+        "seats": {"Antigravity": {"adapter": "cli_oneshot"}},
+    }
+    ev_occ = dict(ev_new, idempotency_key="pcc-bug-pcc-20261228-abcd1234-occ-2")
+    assert bus_router.resolve_targets(ev_occ, cfg_contains) == ["Antigravity"]
+    assert bus_router.resolve_targets(ev_new, cfg_contains) == []
+

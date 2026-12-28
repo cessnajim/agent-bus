@@ -1403,7 +1403,8 @@
         "status": [
           "retrying",
           "dead_letter",
-          "resolved"
+          "resolved",
+          "corrupt_state_quarantined"
         ]
       },
       "state_file": null,
