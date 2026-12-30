@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS waiters (
     created_at REAL NOT NULL,
     min_event_ts REAL,
     min_file TEXT,
-    min_line INTEGER
+    min_line INTEGER,
+    min_lines_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
 CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);
@@ -258,6 +259,7 @@ def _open_conn(db_path: Path, *, create: bool = True, allow_immutable: bool = Tr
         ("min_event_ts", "REAL"),
         ("min_file", "TEXT"),
         ("min_line", "INTEGER"),
+        ("min_lines_json", "TEXT"),
     ):
         if col_name not in existing_waiter_cols:
             conn.execute(f"ALTER TABLE waiters ADD COLUMN {col_name} {col_type}")
@@ -570,12 +572,14 @@ class RouterStore:
         min_event_ts: float | None = None,
         min_file: str | None = None,
         min_line: int | None = None,
+        min_lines: dict[str, int] | None = None,
     ) -> None:
         now = time.time() if now_ts is None else float(now_ts)
         # Default lower bound to floor(now) so RFC3339 timestamps truncated to whole
         # seconds match events published right after registration, while rejecting older
         # backlog/retry events.
         eff_min_ts = float(int(now)) if min_event_ts is None else float(min_event_ts)
+        min_lines_json = json.dumps(min_lines) if min_lines is not None else None
         conn = _open_conn(self.db_path, create=True)
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -583,13 +587,14 @@ class RouterStore:
                 conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
                 conn.execute(
                     "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, "
-                    "claimed_event_key, created_at, min_event_ts, min_file, min_line) "
-                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?) "
+                    "claimed_event_key, created_at, min_event_ts, min_file, min_line, min_lines_json) "
+                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(waiter_id) DO UPDATE SET "
                     "seat=excluded.seat, pid=excluded.pid, topic=excluded.topic, "
                     "match_refs_json=excluded.match_refs_json, expires_at=excluded.expires_at, "
                     "claimed_event_key=NULL, min_event_ts=excluded.min_event_ts, "
-                    "min_file=excluded.min_file, min_line=excluded.min_line",
+                    "min_file=excluded.min_file, min_line=excluded.min_line, "
+                    "min_lines_json=excluded.min_lines_json",
                     (
                         str(waiter_id),
                         str(seat),
@@ -601,6 +606,7 @@ class RouterStore:
                         eff_min_ts,
                         str(min_file) if min_file is not None else None,
                         int(min_line) if min_line is not None else None,
+                        min_lines_json,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -688,8 +694,15 @@ class RouterStore:
             return None
         now = time.time() if now_ts is None else float(now_ts)
         event_key = str(event.get("idempotency_key") or "")
-        conn = _open_conn(self.db_path, create=not read_only, allow_immutable=read_only)
+        conn: sqlite3.Connection | None = None
+        used_immutable = read_only and ("immutable=1" in _ro_uri(self.db_path))
         try:
+            try:
+                conn = _open_conn(self.db_path, create=not read_only, allow_immutable=used_immutable)
+            except sqlite3.DatabaseError:
+                if not used_immutable:
+                    return None
+                conn = _open_conn(self.db_path, create=False, allow_immutable=False)
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='waiters'"
             ).fetchone()
@@ -699,12 +712,19 @@ class RouterStore:
                 conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(waiters)").fetchall()}
             has_bounds = {"min_event_ts", "min_file", "min_line"}.issubset(cols)
-            sel_cols = (
-                "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
-                "min_event_ts, min_file, min_line"
-                if has_bounds
-                else "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key"
-            )
+            has_min_lines = "min_lines_json" in cols
+            if has_bounds and has_min_lines:
+                sel_cols = (
+                    "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
+                    "min_event_ts, min_file, min_line, min_lines_json"
+                )
+            elif has_bounds:
+                sel_cols = (
+                    "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
+                    "min_event_ts, min_file, min_line"
+                )
+            else:
+                sel_cols = "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key"
             # First check claimed waiters for this exact event key (survives fast waiter exit).
             if event_key:
                 claimed_row = conn.execute(
@@ -747,10 +767,21 @@ class RouterStore:
                 if not event_matches_waiter(event, str(row["topic"]), match_refs):
                     continue
                 if has_bounds:
+                    w_min_lines: dict[str, Any] | None = None
+                    if has_min_lines and row["min_lines_json"]:
+                        try:
+                            parsed_ml = json.loads(row["min_lines_json"])
+                            if isinstance(parsed_ml, dict):
+                                w_min_lines = parsed_ml
+                        except json.JSONDecodeError:
+                            w_min_lines = None
                     w_file = row["min_file"]
                     w_line = row["min_line"]
                     w_min_ts = row["min_event_ts"]
-                    if w_file and w_line is not None and ev_file and isinstance(ev_line, int):
+                    if w_min_lines is not None and ev_file and isinstance(ev_line, int):
+                        if ev_file in w_min_lines and ev_line <= int(w_min_lines[ev_file]):
+                            continue
+                    elif w_file and w_line is not None and ev_file and isinstance(ev_line, int):
                         if (ev_file, ev_line) <= (str(w_file), int(w_line)):
                             continue
                     elif w_min_ts is not None:
@@ -761,10 +792,11 @@ class RouterStore:
             if dead_ids and not read_only:
                 conn.executemany("DELETE FROM waiters WHERE waiter_id = ?", [(wid,) for wid in dead_ids])
             return matched
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             return None
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def record_pane_affinity(
         self,
@@ -807,8 +839,15 @@ class RouterStore:
         if not corr_keys or not self.db_path.is_file():
             return None
         now = time.time() if now_ts is None else float(now_ts)
-        conn = _open_conn(self.db_path, create=False, allow_immutable=True)
+        conn: sqlite3.Connection | None = None
+        used_immutable = "immutable=1" in _ro_uri(self.db_path)
         try:
+            try:
+                conn = _open_conn(self.db_path, create=False, allow_immutable=used_immutable)
+            except sqlite3.DatabaseError:
+                if not used_immutable:
+                    return None
+                conn = _open_conn(self.db_path, create=False, allow_immutable=False)
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pane_affinity'"
             ).fetchone()
@@ -824,7 +863,8 @@ class RouterStore:
             if row is None:
                 return None
             return str(row["herdr_session"]), str(row["pane_id"])
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             return None
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()

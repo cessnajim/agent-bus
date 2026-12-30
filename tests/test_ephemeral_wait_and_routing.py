@@ -304,6 +304,55 @@ class TestEphemeralWait(unittest.TestCase):
         self.assertIsNone(ev)
         self.assertEqual(_wait_rows(self.root), [])
 
+    def test_claim_operational_error_exits_2_cleanly_and_router_delivers(self) -> None:
+        import bus_wait
+        from contextlib import redirect_stderr
+        import io
+        from unittest import mock
+
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-claim-err",
+            refs={"request_id": "ce1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                router_store.RouterStore,
+                "claim_waiter_match",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ),
+            redirect_stderr(stderr_buf),
+        ):
+            rc = bus_wait.wait_main(
+                [
+                    "--actor", "antigravity",
+                    "--topic", "agent.assist",
+                    "--ref", "request_id=ce1",
+                    "--ref", "action=resolved",
+                    "--since", "2026-01-01T00:00:00+00:00",
+                    "--timeout", "5",
+                ],
+                root=self.root,
+            )
+        self.assertEqual(rc, 2)
+        self.assertNotIn("Traceback", stderr_buf.getvalue())
+        self.assertIn("claim_error", stderr_buf.getvalue())
+        self.assertEqual(_wait_rows(self.root), [])
+
+        calls: list[list[str]] = []
+        res = bus_router.route_pending(
+            self.root,
+            _base_router_config(),
+            dry_run=False,
+            run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.event_key, r.status) for r in res], [("k-claim-err", "delivered")])
+
     def test_unfiltered_wait_skips_lease_registration(self) -> None:
         proc = subprocess.Popen(
             [
@@ -745,6 +794,206 @@ class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
         self.assertEqual(failed["entries"]["k-wdef-fail::Antigravity"]["alert_status"], "sent")
         self.assertEqual(failed["entries"]["k-wdef-claim::Antigravity"]["status"], "resolved")
         self.assertEqual(failed["entries"]["k-wdef-claim::Antigravity"]["alert_status"], "suppressed")
+
+    def test_retry_unclaimed_waiter_sets_waiter_deferred_and_dispatches_on_sigkill(self) -> None:
+        import signal
+
+        ev_sent = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T15:00:00-08:00",
+            "idempotency_key": "k-sent-to-wdef",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "rsent1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        self.store.save_state(
+            cursor={"file": "2026-12-30.jsonl", "line": 1},
+            delivered={"keys": {}, "recent_wakes": {}},
+            failed={
+                "entries": {
+                    "k-sent-to-wdef::Antigravity": {
+                        "event_key": "k-sent-to-wdef",
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "transient",
+                        "adapter_trace": [],
+                        "event": {"topic": "agent.assist", "actor": "Grok Bot", "idempotency_key": "k-sent-to-wdef", "ts": ev_sent["ts"]},
+                        "delivery_event": ev_sent,
+                        "source_file": "2026-12-30.jsonl",
+                        "source_line": 2,
+                        "status": "retrying",
+                        "first_failed_at": "2026-12-30T15:00:00-08:00",
+                        "updated_at": "2026-12-30T15:00:00-08:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            },
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=rsent1",
+                "--ref", "action=resolved",
+                "--since", "2026-01-01T00:00:00+00:00",
+                "--timeout", "30",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while not _wait_rows(self.root) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(_wait_rows(self.root))
+            proc.send_signal(signal.SIGSTOP)
+
+            now = time.time()
+            calls: list[list[str]] = []
+            res1 = bus_router.route_pending(
+                self.root,
+                self.cfg,
+                dry_run=False,
+                now_epoch=now,
+                retry_only=True,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+            self.assertEqual(calls, [])
+            self.assertEqual([(r.event_key, r.status) for r in res1], [("k-sent-to-wdef", "waiter_deferred")])
+            _c, _d, failed, _q = self.store.load_state(dry_run=True, now_ts=now)
+            self.assertEqual(failed["entries"]["k-sent-to-wdef::Antigravity"]["alert_status"], "waiter_deferred")
+
+            # SIGKILL the waiter; next pass must deliver immediately despite future next_retry_at.
+            proc.kill()
+            proc.wait(timeout=3)
+            res2 = bus_router.route_pending(
+                self.root,
+                self.cfg,
+                dry_run=False,
+                now_epoch=now,
+                retry_only=True,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([(r.event_key, r.status) for r in res2], [("k-sent-to-wdef", "delivered")])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_pre_migration_router_db_read_only_does_not_crash(self) -> None:
+        old_db = self.state_dir / "router.db"
+        conn = sqlite3.connect(str(old_db))
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+            CREATE TABLE delivered (fid TEXT PRIMARY KEY, delivered_at TEXT NOT NULL);
+            CREATE TABLE jobs (
+                fid TEXT PRIMARY KEY, event_key TEXT NOT NULL, seat TEXT NOT NULL,
+                status TEXT NOT NULL, attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
+                next_retry_at TEXT, deadline_at TEXT, alert_status TEXT,
+                payload_json TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO meta(key, value_json) VALUES('cursor', '{"file":"","line":0}');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-old-db",
+            refs={"request_id": "odb1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        res = bus_router.route_pending(self.root, self.cfg, dry_run=True)
+        self.assertEqual([(r.seat, r.status) for r in res], [("Antigravity", "dry_run")])
+        self.assertIsNone(self.store.lookup_pane_affinity(["request_id:odb1"], "Antigravity"))
+
+    def test_earlier_day_file_append_still_defers_to_live_waiter(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        f_old = self.root / "events" / "2026-12-29.jsonl"
+        f_new = self.root / "events" / "2026-12-30.jsonl"
+        f_old.write_text(
+            json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-29T23:59:00-08:00",
+                "idempotency_key": "k-prev-1",
+                "actor": "Grok Bot",
+                "refs": {"request_id": "other", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                "state_delta": {},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        f_new.write_text(
+            json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-30T00:01:00-08:00",
+                "idempotency_key": "k-today-1",
+                "actor": "Grok Bot",
+                "refs": {"request_id": "other2", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                "state_delta": {},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        min_lines = bus_wait._eof_line_counts(self.root / "events")
+        self.assertEqual(min_lines, {"2026-12-29.jsonl": 1, "2026-12-30.jsonl": 1})
+
+        # Advance router cursor past the initial lines, then append a matching event to yesterday's file.
+        self.store.save_state(
+            cursor={"file": "2026-12-29.jsonl", "line": 1},
+            delivered={"keys": {"k-today-1::Antigravity": "2026-12-30T00:01:00+00:00"}, "recent_wakes": {}},
+            failed={"entries": {}, "alerted": [], "evicted": 0},
+        )
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-rollover",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["roll1"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+            min_event_ts=float(int(now)),
+            min_file="2026-12-30.jsonl",
+            min_line=1,
+            min_lines=min_lines,
+        )
+        with f_old.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-29T23:59:59-08:00",
+                "idempotency_key": "k-rollover-match",
+                "actor": "Grok Bot",
+                "refs": {"request_id": "roll1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                "state_delta": {},
+            }) + "\n")
+
+        calls: list[list[str]] = []
+        with mock.patch.object(router_store, "_pid_alive", return_value=True):
+            res = bus_router.route_pending(
+                self.root,
+                self.cfg,
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+        self.assertEqual(calls, [])
+        roll_res = [r for r in res if r.event_key == "k-rollover-match"]
+        self.assertEqual([(r.event_key, r.status) for r in roll_res], [("k-rollover-match", "waiter_deferred")])
 
     def test_non_matching_ref_does_not_suppress_router(self) -> None:
         now = time.time()
@@ -1230,6 +1479,23 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
         )
         self.assertEqual(p_assist_bad.returncode, 2)
         self.assertIn("Grok Bot", p_assist_bad.stderr)
+        self.assertIn("external slugs", p_assist_bad.stderr)
+
+        # External actor slugs/aliases are explicitly accepted and canonicalized.
+        for raw_owner, expected_canon in [("antigravity", "Antigravity"), ("agy", "Antigravity"), ("claude-code", "Claude Code")]:
+            with self.subTest(raw_owner=raw_owner):
+                p_ext = _run_publish(
+                    self.root,
+                    "--topic", "work.owed",
+                    "--actor", "Grok Bot",
+                    "--key", f"w-ext-{raw_owner}",
+                    "--ref", f"work_id=w-ext-{raw_owner}",
+                    "--ref", f"owner={raw_owner}",
+                    "--ref", "repo=cessnajim/agent-bus",
+                    "--ref", "done=pr_merged",
+                )
+                self.assertEqual(p_ext.returncode, 0, p_ext.stderr)
+                self.assertEqual(json.loads(p_ext.stdout)["event"]["refs"]["owner"], expected_canon)
 
     def test_router_resolves_triage_and_preserves_unroutable_owner(self) -> None:
         cfg = _base_router_config()

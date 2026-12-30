@@ -171,7 +171,7 @@ def publish_event(
                 if raw_target not in known_raw and cand_canon not in known_canon:
                     valid_seats = ", ".join(sorted(catalog.get("agents") or {}))
                     raise PublishError(
-                        f"unknown {target_ref} {raw_target!r} for {topic}; valid seats: {valid_seats} (or 'auto' / 'triage')",
+                        f"unknown {target_ref} {raw_target!r} for {topic}; valid seats (or aliases/external slugs): {valid_seats} (or 'auto' / 'triage')",
                         exit_code=2,
                     )
                 refs_clean[target_ref] = cand_canon

@@ -1965,6 +1965,7 @@ def route_pending(
                         next_retry_at=_iso(now + 10),
                         updated_at=_iso(now),
                         last_error=f"deferred to live waiter {w_id} pid={w_pid}",
+                        alert_status="waiter_deferred",
                     )
                     save_failed()
                     results.append(DeliveryResult(

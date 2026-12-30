@@ -14,6 +14,7 @@ import re
 import secrets
 import select
 import signal
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -43,6 +44,10 @@ EXIT_TIMEOUT = 124
 
 class _WaitInterrupted(BaseException):
     """Raised from SIGINT/SIGTERM handler so PEP 475 does not restart select()."""
+
+
+class WaitClaimError(RuntimeError):
+    """Raised when a matching event could not be claimed in router.db."""
 
 
 def parse_topic_patterns(raw_topics: list[str] | None) -> str:
@@ -287,16 +292,23 @@ def _scan_for_match(
     return None, seen_after_key
 
 
+def _eof_line_counts(events_dir: Path) -> dict[str, int]:
+    """Return {filename: count of complete newline-terminated lines} for every day file."""
+    counts: dict[str, int] = {}
+    for f in _list_event_files(events_dir):
+        try:
+            counts[f.name] = sum(1 for raw_line in f.open("rb") if raw_line.endswith(b"\n"))
+        except OSError:
+            counts[f.name] = 0
+    return counts
+
+
 def _eof_position(events_dir: Path) -> tuple[str | None, int | None]:
-    files = _list_event_files(events_dir)
-    if not files:
+    counts = _eof_line_counts(events_dir)
+    if not counts:
         return None, None
-    last = files[-1]
-    try:
-        line_count = sum(1 for raw_line in last.open("rb") if raw_line.endswith(b"\n"))
-    except OSError:
-        return last.name, 0
-    return last.name, line_count
+    last_name = max(counts)
+    return last_name, counts[last_name]
 
 
 def wait_for_event(
@@ -321,11 +333,15 @@ def wait_for_event(
     offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
     min_file: str | None = None
     min_line: int | None = None
+    min_lines: dict[str, int] | None = None
     min_event_ts: float = float(int(now_ts))
     if since_dt is not None:
         min_event_ts = since_dt.timestamp()
     elif not after_key:
-        min_file, min_line = _eof_position(events_dir)
+        min_lines = _eof_line_counts(events_dir)
+        if min_lines:
+            last_name = max(min_lines)
+            min_file, min_line = last_name, min_lines[last_name]
 
     # Unfiltered waits (--topic * with no --ref) never register a lease so they
     # cannot silently swallow unrelated routed work for the seat.
@@ -349,6 +365,7 @@ def wait_for_event(
             min_event_ts=min_event_ts,
             min_file=min_file,
             min_line=min_line,
+            min_lines=min_lines,
         )
 
     matched: dict[str, Any] | None = None
@@ -403,6 +420,10 @@ def wait_for_event(
                             matched = None
                             interrupted = True
                             break
+                        except (sqlite3.Error, OSError) as exc:
+                            matched = None
+                            interrupted = True
+                            raise WaitClaimError(f"failed to claim waiter match: {exc}") from exc
                 matched = ev
                 return matched
             remaining = deadline_mono - time.monotonic()
@@ -420,7 +441,10 @@ def wait_for_event(
                 pass
         watcher.close()
         if matched is None and store is not None and waiter_id is not None:
-            store.unregister_waiter(waiter_id)
+            try:
+                store.unregister_waiter(waiter_id)
+            except (sqlite3.Error, OSError):
+                pass
         if matched is None and not interrupted:
             # Final catch-up scan ONLY on normal timeout (not SIGINT/SIGTERM) AFTER
             # unregistering, so an event deferred to this waiter just before timeout
@@ -435,20 +459,23 @@ def wait_for_event(
                 since_dt=since_dt,
             )
             if ev is not None:
-                matched = ev
                 if store is not None and waiter_id is not None:
                     ev_key = str(ev.get("idempotency_key") or "")
                     if ev_key:
-                        store.claim_waiter_match(
-                            waiter_id,
-                            ev_key,
-                            seat=seat,
-                            pid=os.getpid(),
-                            topic=topic_pattern,
-                            match_refs=refs_filter,
-                            now_ts=time.time(),
-                            grace_seconds=3600.0,
-                        )
+                        try:
+                            store.claim_waiter_match(
+                                waiter_id,
+                                ev_key,
+                                seat=seat,
+                                pid=os.getpid(),
+                                topic=topic_pattern,
+                                match_refs=refs_filter,
+                                now_ts=time.time(),
+                                grace_seconds=3600.0,
+                            )
+                        except (sqlite3.Error, OSError) as exc:
+                            raise WaitClaimError(f"failed to claim waiter match: {exc}") from exc
+                matched = ev
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)
@@ -488,16 +515,29 @@ def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int
         print("--timeout must be >= 0", file=sys.stderr)
         return EXIT_ERROR
 
-    ev = wait_for_event(
-        bus_dir,
-        seat=seat,
-        topic_pattern=topic_pattern,
-        match_refs=match_refs,
-        after_key=args.after_key,
-        since_dt=since_dt,
-        timeout_s=args.timeout,
-        use_lease=not args.no_lease,
-    )
+    try:
+        ev = wait_for_event(
+            bus_dir,
+            seat=seat,
+            topic_pattern=topic_pattern,
+            match_refs=match_refs,
+            after_key=args.after_key,
+            since_dt=since_dt,
+            timeout_s=args.timeout,
+            use_lease=not args.no_lease,
+        )
+    except WaitClaimError as exc:
+        print(
+            json.dumps({
+                "status": "claim_error",
+                "seat": seat,
+                "topic": topic_pattern,
+                "error": str(exc),
+                "ts": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+            }),
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
     if ev is None:
         print(
             json.dumps({
