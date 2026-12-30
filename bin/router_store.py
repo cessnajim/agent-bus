@@ -130,11 +130,11 @@ def _pid_alive(pid: int) -> bool:
                 return False
     except OSError:
         pass
-    # Guard against PID reuse by verifying cmdline looks like a python/bus waiter.
+    # Guard against PID reuse by verifying cmdline belongs to a bus waiter process.
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     try:
         raw_cmd = cmdline_path.read_text(encoding="utf-8", errors="replace").lower()
-        if raw_cmd and not any(tok in raw_cmd for tok in ("python", "busctl", "bus_wait", "pytest", "unittest")):
+        if raw_cmd and not any(tok in raw_cmd for tok in ("busctl", "bus_wait")):
             return False
     except OSError:
         pass
@@ -638,7 +638,7 @@ class RouterStore:
         topic: str = "*",
         match_refs: dict[str, list[str]] | None = None,
         now_ts: float | None = None,
-        grace_seconds: float = 120.0,
+        grace_seconds: float = 3600.0,
     ) -> None:
         if not self.db_path.is_file() and seat is None:
             return

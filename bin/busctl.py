@@ -103,8 +103,6 @@ def main():
             argv += ["--timeout", str(args.timeout)]
         if getattr(args, "no_lease", False):
             argv.append("--no-lease")
-        if getattr(args, "json", False):
-            argv.append("--json")
         return bus_wait.wait_main(argv, root=ROOT)
 
     if args.cmd == "roster":
@@ -198,7 +196,6 @@ def argparse_parser():
     p_wait.add_argument("--since")
     p_wait.add_argument("--timeout", type=float, default=900.0)
     p_wait.add_argument("--no-lease", action="store_true")
-    p_wait.add_argument("--json", action="store_true")
     p_roster = sp.add_parser("roster", help="Show compact seat routing directory")
     p_roster.add_argument("--json", action="store_true")
     p_roster.add_argument("--config", help="Optional router.json path for push_enabled status")

@@ -1545,7 +1545,7 @@ def route_pending(
                 resolution=resolution,
             )
             entry.pop("delivery_event", None)
-            if entry.get("alert_status") in ("pending", "rate_deferred"):
+            if entry.get("alert_status") in ("pending", "rate_deferred", "waiter_deferred"):
                 entry["alert_status"] = "suppressed"
 
         def emit_alert(fid: str):
@@ -1620,7 +1620,7 @@ def route_pending(
             prev_alert = previous.get("alert_status") if previous else None
             if previous and previous.get("status") == "in_flight" and prev_alert == "suppressed":
                 next_alert = "suppressed" if suppressed else "pending"
-            elif previous and prev_alert not in (None, "rate_deferred"):
+            elif previous and prev_alert not in (None, "rate_deferred", "waiter_deferred"):
                 next_alert = prev_alert
             else:
                 next_alert = "suppressed" if suppressed else "pending"
@@ -1857,12 +1857,17 @@ def route_pending(
                 entry.get("alert_status") == "rate_deferred"
                 and "deferred by max_in_flight" in str(entry.get("last_error") or "")
             )
+            is_waiter_deferred = entry.get("alert_status") == "waiter_deferred"
             mif_slot_open = bool(is_mif_deferred and seat_cfg and _in_flight_count(seat) < _seat_max_in_flight(seat_cfg))
-            if _epoch(entry.get("next_retry_at")) > now and not mif_slot_open:
+            waiter_now = store.find_matching_waiter(seat, ev, now_ts=now, read_only=dry_run) if is_waiter_deferred else None
+            waiter_ready = bool(
+                is_waiter_deferred and (waiter_now is None or bool(waiter_now.get("claimed_event_key")))
+            )
+            if _epoch(entry.get("next_retry_at")) > now and not mif_slot_open and not waiter_ready:
                 continue
             if not seat_cfg or seat not in resolve_targets(ev, config, catalog=catalog, routing_doc=routing_doc):
                 if not dry_run:
-                    if entry.get("alert_status") in (None, "rate_deferred"):
+                    if entry.get("alert_status") in (None, "rate_deferred", "waiter_deferred"):
                         entry["alert_status"] = "suppressed" if _is_alert_suppressed(seat, seat_cfg, ev) else "pending"
                     entry.update(status="dead_letter", next_retry_at=None, updated_at=_iso(now),
                                  last_error="seat or route no longer eligible in router config")
@@ -1905,6 +1910,27 @@ def route_pending(
                     save_failed()
                     emit_alert(fid)
                 continue
+            waiter = waiter_now if is_waiter_deferred else store.find_matching_waiter(seat, ev, now_ts=now, read_only=dry_run)
+            if waiter is not None:
+                w_id = str(waiter.get("waiter_id") or "")
+                w_pid = waiter.get("pid")
+                is_claimed = bool(waiter.get("claimed_event_key"))
+                if is_claimed:
+                    if dry_run:
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter="waiter", status="dry_run",
+                            detail=f"would resolve retry via waiter {w_id}",
+                        ))
+                    else:
+                        delivered_keys[fid] = _iso(now)
+                        delivered_dirty = True
+                        _resolve_entry(entry, f"handled_by_waiter:{w_id}")
+                        save_failed(export_delivered=True)
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter="waiter", status="handled_by_waiter",
+                            detail=f"waiter {w_id} pid={w_pid}",
+                        ))
+                    continue
             wakes = [t for t in recent_wakes.get(seat, []) if now - t < rate_window]
             cur_in_flight = _in_flight_count(seat)
             max_if = _seat_max_in_flight(seat_cfg)
@@ -1918,22 +1944,23 @@ def route_pending(
                 results.append(DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="skipped_rate",
                                               detail="retry deferred by rate limit"))
                 continue
-            waiter = store.find_matching_waiter(seat, ev, now_ts=now, read_only=dry_run)
             if waiter is not None:
                 w_id = str(waiter.get("waiter_id") or "")
                 w_pid = waiter.get("pid")
                 if dry_run:
                     results.append(DeliveryResult(
                         seat=seat, event_key=key, adapter="waiter", status="dry_run",
-                        detail=f"would suppress retry via active waiter {w_id}",
+                        detail=f"would defer retry via waiter {w_id}",
                     ))
                 else:
-                    delivered_keys[fid] = _iso(now)
-                    delivered_dirty = True
-                    _resolve_entry(entry, f"handled_by_waiter:{w_id}")
-                    save_failed(export_delivered=True)
+                    entry.update(
+                        next_retry_at=_iso(now + 10),
+                        updated_at=_iso(now),
+                        last_error=f"deferred to live waiter {w_id} pid={w_pid}",
+                    )
+                    save_failed()
                     results.append(DeliveryResult(
-                        seat=seat, event_key=key, adapter="waiter", status="handled_by_waiter",
+                        seat=seat, event_key=key, adapter="waiter", status="waiter_deferred",
                         detail=f"waiter {w_id} pid={w_pid}",
                     ))
                 continue
@@ -1947,7 +1974,7 @@ def route_pending(
                 continue
             if res.status == "delivered":
                 mark_delivered(fid, seat, wakes)
-                if entry.get("alert_status") == "rate_deferred":
+                if entry.get("alert_status") in ("rate_deferred", "waiter_deferred"):
                     entry["alert_status"] = "suppressed"
                 entry.update(attempts=int(entry["attempts"]) + 1, status="resolved", next_retry_at=None,
                              updated_at=_iso(now), adapter_trace=res.adapter_trace, resolution="delivered")
@@ -2086,17 +2113,49 @@ def route_pending(
                 if waiter is not None:
                     w_id = str(waiter.get("waiter_id") or "")
                     w_pid = waiter.get("pid")
+                    is_claimed = bool(waiter.get("claimed_event_key"))
                     if dry_run:
                         results.append(DeliveryResult(
                             seat=seat, event_key=key, adapter="waiter", status="dry_run",
-                            detail=f"would suppress via active waiter {w_id}",
+                            detail=f"would {'suppress' if is_claimed else 'defer'} via waiter {w_id}",
                         ))
-                    else:
+                    elif is_claimed:
                         delivered_keys[dedupe_id] = _iso(now)
                         delivered_dirty = True
                         _persist_state(export_delivered=True)
                         results.append(DeliveryResult(
                             seat=seat, event_key=key, adapter="waiter", status="handled_by_waiter",
+                            detail=f"waiter {w_id} pid={w_pid}",
+                        ))
+                    else:
+                        clean = {k: v for k, v in ev.items() if not k.startswith("_")}
+                        ev_refs = clean.get("refs") or {}
+                        entries[dedupe_id] = {
+                            "event_key": key,
+                            "seat": seat,
+                            "attempts": 0,
+                            "max_attempts": max_attempts,
+                            "next_retry_at": _iso(now + 10),
+                            "last_error": f"deferred to live waiter {w_id} pid={w_pid}",
+                            "adapter_trace": [],
+                            "event": {
+                                "topic": clean.get("topic"),
+                                "actor": clean.get("actor"),
+                                "idempotency_key": key,
+                                "ts": clean.get("ts"),
+                                "work_id": ev_refs.get("work_id"),
+                                "owner": ev_refs.get("owner"),
+                                "note": _redact(clean.get("note", ""), config)[:400],
+                            },
+                            "delivery_event": clean,
+                            "status": "retrying",
+                            "first_failed_at": _iso(now),
+                            "updated_at": _iso(now),
+                            "alert_status": "waiter_deferred",
+                        }
+                        save_failed()
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter="waiter", status="waiter_deferred",
                             detail=f"waiter {w_id} pid={w_pid}",
                         ))
                     continue

@@ -26,7 +26,7 @@ CLI:
 ```text
 busctl.py wait --actor <slug-or-seat> [--topic <pattern> ...] [--ref k=v1,v2 ...]
                [--after-key <idempotency_key>] [--since <ISO-8601>]
-               [--timeout <seconds>] [--no-lease] [--json]
+               [--timeout <seconds>] [--no-lease]
 ```
 
 - Uses Linux `inotify` (`inotify_init1(IN_NONBLOCK | IN_CLOEXEC)`, `inotify_add_watch` on `events/` for `IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO`) paired with `select.select()` for zero-CPU blocking wait. Falls back to a short bounded sleep loop if `inotify_init1` is unavailable.
@@ -71,17 +71,19 @@ CREATE TABLE IF NOT EXISTS pane_affinity (
 CREATE INDEX IF NOT EXISTS idx_pane_affinity_expires ON pane_affinity(expires_at);
 ```
 
-- Unless `--no-lease` is passed, `busctl.py wait` registers its lease **before** the initial pre-scan of existing events so a reply cannot slip between scan and wait.
-- On match, `busctl.py wait` calls `claim_waiter_match(waiter_id, event_key, grace_seconds=120.0)` before exiting `0`.
-- On timeout, `SIGINT`, `SIGTERM`, or abnormal exit, `busctl.py wait` calls `unregister_waiter(waiter_id)` which deletes only rows where `claimed_event_key IS NULL`.
+- Unless `--no-lease` is passed, `busctl.py wait` captures initial scan offsets and `(min_file, min_line)` (complete `\n`-terminated lines only) and registers its lease **before** the first scan loop iteration runs, so the lease has exact lower bounds (cannot suppress backlog/retry events) and no reply can slip between scan and wait.
+- On match, `busctl.py wait` calls `claim_waiter_match(waiter_id, event_key, grace_seconds=3600.0)` before exiting `0`.
+- On timeout, `busctl.py wait` unregisters its unclaimed row first and runs one final catch-up scan so an event deferred just before timeout is still returned.
+- On `SIGINT`/`SIGTERM`, `busctl.py wait` raises immediately out of `select()` (PEP 475 safe), unregisters its unclaimed row, and exits `124` without claiming, so the router dispatches normally to the seat.
 - `RouterStore.find_matching_waiter(seat, event, now_ts=None)`:
   - If `router.db` does not exist yet, returns `None` without creating the file.
   - Prunes rows with `expires_at <= now`.
   - First returns any row matching `(seat, claimed_event_key == event_key)` (protects against the waiter-exited-before-router-ran race even after the waiter PID is gone).
-  - Otherwise checks unclaimed rows for `seat`: validates `_pid_alive(pid)` (exists, not zombie, cmdline looks like a python/bus process when readable) and `_event_matches_waiter(event, topic, match_refs)`. Prunes dead-PID unclaimed rows opportunistically.
+  - Otherwise checks unclaimed rows for `seat`: validates `_pid_alive(pid)` (exists, not zombie, cmdline matches `busctl`/`bus_wait` when readable), event bounds (`(ev_file, ev_line) > (min_file, min_line)` or `ev_ts >= min_event_ts`), and `_event_matches_waiter(event, topic, match_refs)`. Prunes dead-PID unclaimed rows opportunistically.
 - In `bus_router.route_pending()`, right before calling `deliver_to_seat()` (for both new events and due retries):
   - Dry-run: appends `DeliveryResult(..., adapter="waiter", status="dry_run", detail=...)`.
-  - Live: marks `delivered_keys[fid]`, resolves retry entry if retrying, appends `DeliveryResult(..., adapter="waiter", status="handled_by_waiter", detail=...)`, and skips `deliver_to_seat()`.
+  - Live + **claimed** waiter: marks `delivered_keys[fid]`, resolves retry entry if retrying, appends `DeliveryResult(..., adapter="waiter", status="handled_by_waiter", detail=...)`, and skips `deliver_to_seat()`.
+  - Live + **unclaimed** waiter: does **not** mark `delivered_keys[fid]`; queues/updates the entry as `status="retrying"`, `alert_status="waiter_deferred"` with a 10s retry (`next_retry_at`). Once the waiter claims it, the next pass marks `handled_by_waiter`. If the waiter is `SIGKILL`ed or exits without claiming, the next pass sees no live waiter and dispatches immediately without waiting for `next_retry_at`.
 - Dead PID or expired lease falls back transparently to normal `herdr_pane` -> `cli_oneshot` delivery.
 
 ### 3. Herdr exact pane affinity (`bin/publish.py` + `bin/bus_router.py`)
@@ -118,7 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_pane_affinity_expires ON pane_affinity(expires_at
 2. `busctl.py wait --after-key <req>` matches an already-published reply immediately without race loss.
 3. `busctl.py wait` safely waits for an incomplete trailing JSONL line to receive its newline and parses the full event.
 4. `busctl.py wait --timeout 0.3` exits `124` and removes its unclaimed waiter row from `router.db`.
-5. `bus_router.route_pending()` suppresses dispatch (`status="handled_by_waiter"`, `adapter="waiter"`) when a live matching waiter exists, without invoking `run_cmd`.
+5. `bus_router.route_pending()` returns `handled_by_waiter` (permanent `delivered_keys`) for a claimed waiter and `waiter_deferred` (`status="retrying"`, `alert_status="waiter_deferred"`) for an unclaimed live waiter, without invoking `run_cmd`. If the unclaimed waiter is SIGKILLed before claiming, the next `route_pending()` delivers via `run_cmd`.
 6. Non-matching ref values on a waiter do NOT suppress routing.
 7. A claimed waiter (`claimed_event_key == event_key`, unexpired grace TTL) suppresses routing even after its PID has exited.
 8. A dead-PID or expired unclaimed waiter is ignored/pruned and `bus_router` dispatches normally.

@@ -208,12 +208,19 @@ def _init_scan_state(
             offsets[f] = 0
         return offsets, True
 
-    # Default: start at EOF so we only match newly appended events.
+    # Default: start at EOF of complete lines only so an unfinished trailing line
+    # is scanned once its newline arrives (matching _eof_position and bus_router).
     for f in files:
+        pos = 0
         try:
-            offsets[f] = f.stat().st_size
+            raw_bytes = f.read_bytes()
+            for raw_line in raw_bytes.splitlines(keepends=True):
+                if not raw_line.endswith(b"\n"):
+                    break
+                pos += len(raw_line)
         except OSError:
-            offsets[f] = 0
+            pos = 0
+        offsets[f] = pos
     return offsets, True
 
 
@@ -279,7 +286,7 @@ def _eof_position(events_dir: Path) -> tuple[str | None, int | None]:
         return None, None
     last = files[-1]
     try:
-        line_count = sum(1 for _ in last.open("rb"))
+        line_count = sum(1 for raw_line in last.open("rb") if raw_line.endswith(b"\n"))
     except OSError:
         return last.name, 0
     return last.name, line_count
@@ -332,6 +339,7 @@ def wait_for_event(
         )
 
     matched: dict[str, Any] | None = None
+    interrupted = False
     prev_handlers: dict[signal.Signals, Any] = {}
 
     def _on_sig(signum: int, _frame: Any) -> None:
@@ -345,7 +353,6 @@ def wait_for_event(
             pass
 
     watcher = _InotifyWatcher(events_dir)
-    unregistered = False
     try:
         while True:
             ev, seen_after_key = _scan_for_match(
@@ -370,7 +377,7 @@ def wait_for_event(
                             topic=topic_pattern,
                             match_refs=refs_filter,
                             now_ts=time.time(),
-                            grace_seconds=120.0,
+                            grace_seconds=3600.0,
                         )
                 return matched
             remaining = deadline_mono - time.monotonic()
@@ -378,7 +385,7 @@ def wait_for_event(
                 break
             watcher.wait(remaining)
     except _WaitInterrupted:
-        pass
+        interrupted = True
     finally:
         # Ignore further signals briefly while unregistering and doing final catch-up scan.
         for sig in list(prev_handlers):
@@ -389,10 +396,10 @@ def wait_for_event(
         watcher.close()
         if matched is None and store is not None and waiter_id is not None:
             store.unregister_waiter(waiter_id)
-            unregistered = True
-        if matched is None:
-            # Final catch-up scan AFTER unregistering so an event suppressed by the
-            # router just before exit cannot be lost.
+        if matched is None and not interrupted:
+            # Final catch-up scan ONLY on normal timeout (not SIGINT/SIGTERM) AFTER
+            # unregistering, so an event deferred to this waiter just before timeout
+            # is still returned while an explicitly killed waiter lets the router deliver.
             ev, seen_after_key = _scan_for_match(
                 events_dir,
                 offsets,
@@ -415,10 +422,8 @@ def wait_for_event(
                             topic=topic_pattern,
                             match_refs=refs_filter,
                             now_ts=time.time(),
-                            grace_seconds=120.0,
+                            grace_seconds=3600.0,
                         )
-        elif not unregistered and store is not None and waiter_id is not None:
-            pass
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)
@@ -438,7 +443,6 @@ def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int
     ap.add_argument("--since", help="Match only events strictly after this ISO-8601 timestamp")
     ap.add_argument("--timeout", type=float, default=900.0, help="Timeout in seconds (default: 900)")
     ap.add_argument("--no-lease", action="store_true", help="Do not register a router waiter lease")
-    ap.add_argument("--json", action="store_true", help="Output JSON (default)")
     args = ap.parse_args(argv)
 
     bus_dir = root if root is not None else chase.bus_root()

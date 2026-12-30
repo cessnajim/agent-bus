@@ -324,7 +324,7 @@ class TestEphemeralWait(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=2)
 
-    def test_timeout_final_scan_recovers_event_suppressed_before_exit(self) -> None:
+    def test_timeout_final_scan_recovers_event_deferred_before_exit(self) -> None:
         import bus_wait
         from unittest import mock
 
@@ -335,9 +335,7 @@ class TestEphemeralWait(unittest.TestCase):
             calls.append(cmd)
             return 0, "ok"
 
-        orig_wait = bus_wait._InotifyWatcher.wait
-
-        def inject_then_return(self_w: Any, timeout_s: float) -> None:
+        def inject_then_expire(self_w: Any, timeout_s: float) -> None:
             publish.publish_event(
                 topic="agent.assist",
                 actor="Grok Bot",
@@ -347,12 +345,17 @@ class TestEphemeralWait(unittest.TestCase):
                 skip_hooks=True,
             )
             res = bus_router.route_pending(self.root, cfg, dry_run=False, run_cmd=fake_run)
-            self.assertEqual([(r.seat, r.adapter, r.status) for r in res], [("Antigravity", "waiter", "handled_by_waiter")])
+            self.assertEqual([(r.seat, r.adapter, r.status) for r in res], [("Antigravity", "waiter", "waiter_deferred")])
             self.assertEqual(calls, [])
-            # Simulate immediate deadline expiry right after router suppressed.
-            raise bus_wait._WaitInterrupted(15)
+            # Advance past deadline on next loop check so normal timeout path runs.
+            clock["now"] += 10.0
 
-        with mock.patch.object(bus_wait._InotifyWatcher, "wait", inject_then_return):
+        clock = {"now": 100.0}
+        with (
+            mock.patch.object(router_store, "_pid_alive", return_value=True),
+            mock.patch.object(bus_wait._InotifyWatcher, "wait", inject_then_expire),
+            mock.patch.object(bus_wait.time, "monotonic", side_effect=lambda: clock["now"]),
+        ):
             ev = bus_wait.wait_for_event(
                 self.root,
                 seat="Antigravity",
@@ -364,8 +367,110 @@ class TestEphemeralWait(unittest.TestCase):
         self.assertIsNotNone(ev)
         assert ev is not None
         self.assertEqual(ev["idempotency_key"], "k-race-timeout")
-        # Restore check unused variable sanity
-        self.assertIsNotNone(orig_wait)
+
+    def test_sigterm_does_not_claim_and_router_dispatches(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        cfg = _base_router_config()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        def publish_then_sigterm(self_w: Any, timeout_s: float) -> None:
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="k-sigterm-handoff",
+                refs={"request_id": "sig-handoff", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            raise bus_wait._WaitInterrupted(15)
+
+        with (
+            mock.patch.object(router_store, "_pid_alive", return_value=True),
+            mock.patch.object(bus_wait._InotifyWatcher, "wait", publish_then_sigterm),
+        ):
+            ev = bus_wait.wait_for_event(
+                self.root,
+                seat="Antigravity",
+                topic_pattern="agent.assist",
+                match_refs={"request_id": ["sig-handoff"], "action": ["resolved"]},
+                timeout_s=30.0,
+                use_lease=True,
+            )
+        self.assertIsNone(ev)
+        self.assertEqual(_wait_rows(self.root), [])
+        res = bus_router.route_pending(self.root, cfg, dry_run=False, run_cmd=fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.seat, r.status) for r in res], [("Antigravity", "delivered")])
+
+    def test_eof_partial_line_matches_router_line_numbering(self) -> None:
+        import bus_wait
+
+        ev_file = self.root / "events" / "2026-12-30.jsonl"
+        ev_doc = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T15:00:00-08:00",
+            "idempotency_key": "k-eof-partial",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "eof-p", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            "state_delta": {},
+        }
+        full_line = json.dumps(ev_doc) + "\n"
+        split = len(full_line) // 2
+        ev_file.write_text(full_line[:split], encoding="utf-8")
+
+        offsets, _seen = bus_wait._init_scan_state(self.root / "events", after_key=None, since_dt=None)
+        min_file, min_line = bus_wait._eof_position(self.root / "events")
+        self.assertEqual(offsets[ev_file], 0)
+        self.assertEqual((min_file, min_line), ("2026-12-30.jsonl", 0))
+
+        # Finish the trailing line and verify both waiter and router agree it is line 1 > min_line (0).
+        with ev_file.open("a", encoding="utf-8") as fh:
+            fh.write(full_line[split:])
+        ev, _ = bus_wait._scan_for_match(
+            self.root / "events",
+            offsets,
+            topic_pattern="agent.assist",
+            match_refs={"request_id": ["eof-p"]},
+            after_key=None,
+            seen_after_key=True,
+            since_dt=None,
+        )
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev["idempotency_key"], "k-eof-partial")
+
+        store = router_store.RouterStore(self.root / "state" / "router")
+        now = time.time()
+        store.register_waiter(
+            waiter_id="w-eof-partial",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["eof-p"]},
+            expires_at=now + 60,
+            now_ts=now,
+            min_event_ts=float(int(now)),
+            min_file=min_file,
+            min_line=min_line,
+        )
+        from unittest import mock
+        cfg = _base_router_config()
+        calls: list[list[str]] = []
+        with mock.patch.object(router_store, "_pid_alive", return_value=True):
+            res = bus_router.route_pending(
+                self.root,
+                cfg,
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual([(r.seat, r.adapter, r.status) for r in res], [("Antigravity", "waiter", "waiter_deferred")])
 
 
 class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
@@ -379,34 +484,164 @@ class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_live_matching_waiter_suppresses_router(self) -> None:
+    def test_live_unclaimed_waiter_defers_and_sigkill_delivers(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=r1",
+                "--ref", "action=resolved",
+                "--timeout", "30",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while not _wait_rows(self.root) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(_wait_rows(self.root), "waiter lease did not register")
+            # Pause child with SIGSTOP so we test unclaimed deferral deterministically.
+            import signal
+            proc.send_signal(signal.SIGSTOP)
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="k-r1-res",
+                refs={"request_id": "r1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+                calls.append(cmd)
+                return 0, "ok"
+
+            first = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+            self.assertEqual(calls, [])
+            self.assertEqual([(r.seat, r.adapter, r.status) for r in first], [("Antigravity", "waiter", "waiter_deferred")])
+
+            # Now SIGKILL the waiter without claiming; next route_pending must deliver immediately.
+            proc.kill()
+            proc.wait(timeout=3)
+            second = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([(r.seat, r.status) for r in second], [("Antigravity", "delivered")])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_waiter_deferred_fallback_failure_alerts_and_claim_resolves_early(self) -> None:
         now = time.time()
-        self.store.register_waiter(
-            waiter_id="w-live",
+        # 1) Fallback failure after waiter disappears transitions alert_status out of waiter_deferred.
+        ev_fail = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T15:00:00-08:00",
+            "idempotency_key": "k-wdef-fail",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "rf1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        # 2) Claimed waiter resolves immediately even with future next_retry_at and exhausted wake budget.
+        ev_claim = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T15:00:00-08:00",
+            "idempotency_key": "k-wdef-claim",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "rc1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        self.store.save_state(
+            cursor={"file": "2026-12-30.jsonl", "line": 2},
+            delivered={"keys": {}, "recent_wakes": {"Antigravity": [now, now, now]}},
+            failed={
+                "entries": {
+                    "k-wdef-fail::Antigravity": {
+                        "event_key": "k-wdef-fail",
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": "2099-01-01T00:00:00+00:00",
+                        "last_error": "deferred to live waiter w-gone pid=99999997",
+                        "adapter_trace": [],
+                        "event": {"topic": "agent.assist", "actor": "Grok Bot", "idempotency_key": "k-wdef-fail", "ts": ev_fail["ts"]},
+                        "delivery_event": ev_fail,
+                        "status": "retrying",
+                        "first_failed_at": "2026-12-30T15:00:00+00:00",
+                        "updated_at": "2026-12-30T15:00:00+00:00",
+                        "alert_status": "waiter_deferred",
+                    },
+                    "k-wdef-claim::Antigravity": {
+                        "event_key": "k-wdef-claim",
+                        "seat": "Antigravity",
+                        "attempts": 0,
+                        "max_attempts": 4,
+                        "next_retry_at": "2099-01-01T00:00:00+00:00",
+                        "last_error": "deferred to live waiter w-claim pid=99999996",
+                        "adapter_trace": [],
+                        "event": {"topic": "agent.assist", "actor": "Grok Bot", "idempotency_key": "k-wdef-claim", "ts": ev_claim["ts"]},
+                        "delivery_event": ev_claim,
+                        "status": "retrying",
+                        "first_failed_at": "2026-12-30T15:00:00+00:00",
+                        "updated_at": "2026-12-30T15:00:00+00:00",
+                        "alert_status": "waiter_deferred",
+                    },
+                },
+                "alerted": [],
+                "evicted": 0,
+            },
+        )
+        self.store.claim_waiter_match(
+            "w-claim",
+            "k-wdef-claim",
             seat="Antigravity",
-            pid=os.getpid(),
+            pid=99999996,
             topic="agent.assist",
-            match_refs={"request_id": ["r1"], "action": ["resolved"]},
-            expires_at=now + 60,
+            match_refs={"request_id": ["rc1"]},
             now_ts=now,
+            grace_seconds=3600.0,
         )
-        publish.publish_event(
-            topic="agent.assist",
-            actor="Grok Bot",
-            key="k-r1-res",
-            refs={"request_id": "r1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
-            root=self.root,
-            skip_hooks=True,
+        cfg = _base_router_config()
+        cfg["max_wakes_per_window"] = 3
+        alerts: list[dict[str, Any]] = []
+        res = bus_router.route_pending(
+            self.root,
+            cfg,
+            dry_run=False,
+            now_epoch=now,
+            retry_only=True,
+            run_cmd=lambda *a: (1, "boom"),
+            publish_alert=lambda _root, alert: alerts.append(alert),
         )
-        calls: list[list[str]] = []
+        by_key = {r.event_key: r for r in res}
+        self.assertEqual(by_key["k-wdef-claim"].status, "handled_by_waiter")
+        self.assertEqual(by_key["k-wdef-fail"].status, "skipped_rate")
 
-        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
-            calls.append(cmd)
-            return 0, "ok"
-
-        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
-        self.assertEqual(calls, [])
-        self.assertEqual([(r.seat, r.adapter, r.status) for r in results], [("Antigravity", "waiter", "handled_by_waiter")])
+        # Now allow wake budget so fallback runs and fails; alert_status must leave waiter_deferred.
+        cfg["max_wakes_per_window"] = 10
+        res2 = bus_router.route_pending(
+            self.root,
+            cfg,
+            dry_run=False,
+            now_epoch=now,
+            retry_only=True,
+            run_cmd=lambda *a: (1, "boom"),
+            publish_alert=lambda _root, alert: alerts.append(alert),
+        )
+        self.assertEqual([(r.event_key, r.status) for r in res2], [("k-wdef-fail", "error")])
+        self.assertEqual(len(alerts), 1)
+        _c, _d, failed, _q = self.store.load_state(dry_run=True, now_ts=now)
+        self.assertEqual(failed["entries"]["k-wdef-fail::Antigravity"]["alert_status"], "sent")
+        self.assertEqual(failed["entries"]["k-wdef-claim::Antigravity"]["status"], "resolved")
+        self.assertEqual(failed["entries"]["k-wdef-claim::Antigravity"]["alert_status"], "suppressed")
 
     def test_non_matching_ref_does_not_suppress_router(self) -> None:
         now = time.time()
