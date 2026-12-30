@@ -70,3 +70,33 @@ independently checks `state/router/failed.json` (ignoring rate-limited deferrals
 
 Specialist seats with `relay_via: "Grok Bot"` inherit that seat's webhook settings.
 Their payload includes `seat`, `target_agent_id`, `relay_via`, and the original `refs`.
+
+## Ephemeral waiter leases (`busctl.py wait`) and Herdr pane affinity
+
+Interactive and ephemeral CLI sessions should not poll `events/*.jsonl` on a timer.
+Run `busctl.py wait` in the background instead:
+
+```bash
+~/Projects/agent-bus/bin/busctl.py wait \
+  --actor antigravity \
+  --topic agent.assist \
+  --ref request_id=<slug> --ref action=resolved,blocked_on_jim \
+  --after-key agent-assist-<slug>-req \
+  --timeout 900
+```
+
+- Uses Linux `inotify` (zero polling, zero CPU) and exits `0` printing the matching event JSON (or `124` on timeout).
+- Registers a waiter lease in `state/router/router.db` (`waiters` table). When a live or freshly claimed waiter matches an outgoing event for that seat, `bus_router.py` records `handled_by_waiter` and skips spawning a duplicate `cli_oneshot` / `herdr_pane` worker.
+- If the waiting session exits, dies, or times out, the lease is removed/ignored and `bus_router.py` falls back to normal seat routing.
+- When `publish.py` runs inside Herdr (`HERDR_SESSION` + `HERDR_PANE_ID`), it records `pane_affinity` for `work_id`, `request_id`, and `bug_id`. `_deliver_herdr` prefers that originating pane first when idle/done, then falls back to any matching idle/done pane.
+
+## Self-describing routing directory (`busctl.py roster` / `route`)
+
+`catalog/routing.json` describes seat ownership, repo mappings, and canonical intake routes by intent:
+
+```bash
+~/Projects/agent-bus/bin/busctl.py roster
+~/Projects/agent-bus/bin/busctl.py route --kind code --repo northidaholabs/pointcloudcraft --actor claude-code
+```
+
+`publish.py` accepts `owner=auto` / `owner=triage` on `work.owed` and `helper=auto` / `helper=triage` on `agent.assist`, and rejects unknown owners/helpers with exit `2` instead of writing an unroutable event. See [ephemeral-wait-and-routing.md](ephemeral-wait-and-routing.md) for the full spec.

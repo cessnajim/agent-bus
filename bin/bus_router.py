@@ -40,6 +40,7 @@ import chase  # noqa: E402
 import publish  # noqa: E402
 import router_handlers  # noqa: E402
 import router_store  # noqa: E402
+import routing  # noqa: E402
 
 DAY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 DEFAULT_CONFIG = Path.home() / ".config" / "agent-bus" / "router.json"
@@ -287,6 +288,9 @@ def resolve_targets_detailed(
         tn = _norm_seat(t)
         if tn in EXCLUDED_SEATS:
             continue
+        if tn == "triage":
+            t = routing.triage_seat(None)
+            tn = _norm_seat(t)
         canon = seat_by_norm.get(tn)
         cat_canon = chase.canonical_name(t, cat) if cat else ""
         if not canon and cat_canon:
@@ -413,6 +417,13 @@ def build_prompt(event: dict[str, Any], seat: str) -> str:
             f"Respond by completing the requested action and publishing the resulting event (e.g. work.done) to ~/Projects/agent-bus "
             f"(pass --ref hop={hop + 1} on any follow-up event)."
         )
+    lines.append(
+        "Routing: to hand off blockers or side-findings, run `~/Projects/agent-bus/bin/busctl.py route --kind <account|pcc_bug|copy_review|code|triage> [--repo <owner/name>]` "
+        "or `~/Projects/agent-bus/bin/busctl.py roster`."
+    )
+    lines.append(
+        "Wait: use background `~/Projects/agent-bus/bin/busctl.py wait` for replies (never polling timers); AGENT_BUS_PARENT_HOP propagates automatically."
+    )
     return "\n".join(lines)
 
 
@@ -1005,7 +1016,7 @@ def _deliver_one(
         )
 
     if adapter in ("herdr_pane", "herdr"):
-        return _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd)
+        return _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, state_root=state_root)
 
     return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail=f"unknown adapter: {adapter!r}")
 
@@ -1061,7 +1072,7 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
     return False
 
 
-def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd) -> "DeliveryResult":
+def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_root: Path | None = None) -> "DeliveryResult":
     key = str(event.get("idempotency_key", ""))
 
     def result(status, detail, uncertain=False):
@@ -1139,6 +1150,26 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd) -> "Delivery
             if eligible(a):
                 candidates.append((name, a))
     candidates.sort(key=lambda x: 0 if x[1].get("agent_status") == "idle" else 1)
+
+    preferred: tuple[str, str] | None = None
+    corr_keys = [
+        f"{rk}:{refs[rk]}"
+        for rk in ("work_id", "request_id", "bug_id")
+        if refs.get(rk)
+    ]
+    if corr_keys and state_root is not None:
+        try:
+            aff_store = router_store.RouterStore(state_root / "state" / "router")
+            preferred = aff_store.lookup_pane_affinity(corr_keys, seat)
+        except Exception:
+            preferred = None
+    if preferred is not None:
+        candidates.sort(
+            key=lambda x: (
+                0 if (x[0], str(x[1].get("pane_id") or "")) == preferred else 1,
+                0 if x[1].get("agent_status") == "idle" else 1,
+            )
+        )
 
     for name, a in candidates:
         pane = str(a["pane_id"])
@@ -1867,6 +1898,25 @@ def route_pending(
                 results.append(DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="skipped_rate",
                                               detail="retry deferred by rate limit"))
                 continue
+            waiter = store.find_matching_waiter(seat, ev, now_ts=now, read_only=dry_run)
+            if waiter is not None:
+                w_id = str(waiter.get("waiter_id") or "")
+                w_pid = waiter.get("pid")
+                if dry_run:
+                    results.append(DeliveryResult(
+                        seat=seat, event_key=key, adapter="waiter", status="dry_run",
+                        detail=f"would suppress retry via active waiter {w_id}",
+                    ))
+                else:
+                    delivered_keys[fid] = _iso(now)
+                    delivered_dirty = True
+                    _resolve_entry(entry, f"handled_by_waiter:{w_id}")
+                    save_failed(export_delivered=True)
+                    results.append(DeliveryResult(
+                        seat=seat, event_key=key, adapter="waiter", status="handled_by_waiter",
+                        detail=f"waiter {w_id} pid={w_pid}",
+                    ))
+                continue
             attempted.add(fid)
             res = deliver_to_seat(ev, seat, seat_cfg, config=config, dry_run=dry_run,
                                   http_post=http_post, run_cmd=run_cmd, state_root=root)
@@ -2010,6 +2060,25 @@ def route_pending(
                         status="skipped_rate",
                         detail=f"{len(wakes)}/{max_wakes} in {rate_window}s (queued for {next_at})",
                     ))
+                    continue
+
+                waiter = store.find_matching_waiter(seat, ev, now_ts=now, read_only=dry_run)
+                if waiter is not None:
+                    w_id = str(waiter.get("waiter_id") or "")
+                    w_pid = waiter.get("pid")
+                    if dry_run:
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter="waiter", status="dry_run",
+                            detail=f"would suppress via active waiter {w_id}",
+                        ))
+                    else:
+                        delivered_keys[dedupe_id] = _iso(now)
+                        delivered_dirty = True
+                        _persist_state(export_delivered=True)
+                        results.append(DeliveryResult(
+                            seat=seat, event_key=key, adapter="waiter", status="handled_by_waiter",
+                            detail=f"waiter {w_id} pid={w_pid}",
+                        ))
                     continue
 
                 res = deliver_to_seat(ev, seat, seats_cfg[seat], config=config, dry_run=dry_run,

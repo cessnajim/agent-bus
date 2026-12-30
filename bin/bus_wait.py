@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Zero-polling Linux inotify waiter for agent-bus events.
+
+Blocks until a matching event appears in $AGENT_BUS_ROOT/events/YYYY-MM-DD.jsonl
+(or times out), optionally holding a waiter lease in state/router/router.db so
+bus_router.py suppresses duplicate headless CLI spawns for the same reply.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chase  # noqa: E402
+import inbox  # noqa: E402
+import router_store  # noqa: E402
+
+DAY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
+
+# Linux inotify constants (sys/inotify.h)
+IN_MODIFY = 0x00000002
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_NONBLOCK = 0x00000800
+IN_CLOEXEC = 0x00080000
+WATCH_MASK = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO
+
+EXIT_MATCH = 0
+EXIT_ERROR = 2
+EXIT_TIMEOUT = 124
+
+
+def parse_topic_patterns(raw_topics: list[str] | None) -> str:
+    if not raw_topics:
+        return "*"
+    parts: list[str] = []
+    for item in raw_topics:
+        for tok in str(item).split(","):
+            t = tok.strip()
+            if t:
+                parts.append(t)
+    return ",".join(parts) if parts else "*"
+
+
+def parse_ref_filters(raw_refs: list[str] | None) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for item in raw_refs or []:
+        if "=" not in item:
+            raise ValueError(f"expected --ref key=value[,value2], got {item!r}")
+        k, v = item.split("=", 1)
+        key = k.strip()
+        if not key:
+            raise ValueError(f"empty ref key in {item!r}")
+        vals = [part.strip() for part in v.split(",") if part.strip()]
+        if not vals:
+            raise ValueError(f"empty ref value list in {item!r}")
+        out.setdefault(key, []).extend(vals)
+    return out
+
+
+def _list_event_files(events_dir: Path) -> list[Path]:
+    if not events_dir.is_dir():
+        return []
+    return sorted(p for p in events_dir.iterdir() if p.is_file() and DAY_FILE_RE.match(p.name))
+
+
+def _parse_since(raw_since: str | None) -> datetime | None:
+    if not raw_since:
+        return None
+    dt = chase.parse_ts(raw_since)
+    if dt is None:
+        raise ValueError(f"invalid --since ISO timestamp: {raw_since!r}")
+    return dt
+
+
+def _event_after_since(ev: dict[str, Any], since_dt: datetime) -> bool:
+    ev_dt = chase.parse_ts(ev.get("ts"))
+    if ev_dt is None:
+        return False
+    return ev_dt > since_dt
+
+
+class _InotifyWatcher:
+    """Tiny stdlib-only Linux inotify wrapper with clean polling fallback."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.fd: int | None = None
+        self.wd: int = -1
+        self._init_inotify()
+
+    def _init_inotify(self) -> None:
+        if not sys.platform.startswith("linux"):
+            return
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+            fd = int(libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
+            if fd < 0:
+                return
+            wd = int(libc.inotify_add_watch(fd, os.fsencode(str(self.directory)), WATCH_MASK))
+            if wd < 0:
+                os.close(fd)
+                return
+            self.fd = fd
+            self.wd = wd
+        except (OSError, AttributeError):
+            self.close()
+
+    def wait(self, timeout_s: float) -> None:
+        if timeout_s <= 0:
+            return
+        if self.fd is None:
+            time.sleep(min(timeout_s, 0.25))
+            return
+        try:
+            readable, _, _ = select.select([self.fd], [], [], timeout_s)
+        except InterruptedError:
+            return
+        if readable:
+            while True:
+                try:
+                    data = os.read(self.fd, 65536)
+                    if not data:
+                        break
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+
+    def close(self) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+            self.wd = -1
+
+
+def _init_scan_state(
+    events_dir: Path,
+    *,
+    after_key: str | None,
+    since_dt: datetime | None,
+) -> tuple[dict[Path, int], bool]:
+    """Return (file->byte_offset map, seen_after_key flag)."""
+    files = _list_event_files(events_dir)
+    offsets: dict[Path, int] = {}
+    if after_key:
+        # Look through the last 2 event files for after_key.
+        for f in files[:-2]:
+            try:
+                offsets[f] = f.stat().st_size
+            except OSError:
+                offsets[f] = 0
+        recent = files[-2:]
+        found = False
+        for f in recent:
+            if found:
+                offsets[f] = 0
+                continue
+            pos = 0
+            try:
+                raw_bytes = f.read_bytes()
+            except OSError:
+                offsets[f] = 0
+                continue
+            for raw_line in raw_bytes.splitlines(keepends=True):
+                if not raw_line.endswith(b"\n"):
+                    break
+                next_pos = pos + len(raw_line)
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    try:
+                        ev = json.loads(text)
+                    except json.JSONDecodeError:
+                        ev = None
+                    if isinstance(ev, dict) and ev.get("idempotency_key") == after_key:
+                        offsets[f] = next_pos
+                        found = True
+                        break
+                pos = next_pos
+            if not found:
+                offsets[f] = 0
+        return offsets, found
+
+    if since_dt is not None:
+        for f in files:
+            offsets[f] = 0
+        return offsets, True
+
+    # Default: start at EOF so we only match newly appended events.
+    for f in files:
+        try:
+            offsets[f] = f.stat().st_size
+        except OSError:
+            offsets[f] = 0
+    return offsets, True
+
+
+def _scan_for_match(
+    events_dir: Path,
+    offsets: dict[Path, int],
+    *,
+    topic_pattern: str,
+    match_refs: dict[str, list[str]],
+    after_key: str | None,
+    seen_after_key: bool,
+    since_dt: datetime | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read complete lines appended past offsets; return (matched_event, seen_after_key)."""
+    for f in _list_event_files(events_dir):
+        start_pos = offsets.get(f, 0)
+        try:
+            size = f.stat().st_size
+        except OSError:
+            continue
+        if size < start_pos:
+            start_pos = 0
+        if size == start_pos:
+            offsets[f] = start_pos
+            continue
+        try:
+            with f.open("rb") as fh:
+                fh.seek(start_pos)
+                chunk = fh.read()
+        except OSError:
+            continue
+        pos = start_pos
+        for raw_line in chunk.splitlines(keepends=True):
+            if not raw_line.endswith(b"\n"):
+                # Incomplete trailing line; leave offset before it until flushed.
+                break
+            pos += len(raw_line)
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                ev = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if after_key and not seen_after_key:
+                if ev.get("idempotency_key") == after_key:
+                    seen_after_key = True
+                continue
+            if since_dt is not None and not _event_after_since(ev, since_dt):
+                continue
+            if router_store.event_matches_waiter(ev, topic_pattern, match_refs):
+                offsets[f] = pos
+                return ev, seen_after_key
+        offsets[f] = pos
+    return None, seen_after_key
+
+
+def wait_for_event(
+    root: Path,
+    *,
+    seat: str,
+    topic_pattern: str = "*",
+    match_refs: dict[str, list[str]] | None = None,
+    after_key: str | None = None,
+    since_dt: datetime | None = None,
+    timeout_s: float = 900.0,
+    use_lease: bool = True,
+) -> dict[str, Any] | None:
+    events_dir = root / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    refs_filter = match_refs or {}
+    now_ts = time.time()
+    deadline_mono = time.monotonic() + max(0.0, float(timeout_s))
+
+    store: router_store.RouterStore | None = None
+    waiter_id: str | None = None
+    if use_lease:
+        store = router_store.RouterStore(root / "state" / "router")
+        waiter_id = f"w-{os.getpid()}-{secrets.token_hex(6)}"
+        store.register_waiter(
+            waiter_id=waiter_id,
+            seat=seat,
+            pid=os.getpid(),
+            topic=topic_pattern,
+            match_refs=refs_filter,
+            expires_at=now_ts + max(0.0, float(timeout_s)) + 15.0,
+            now_ts=now_ts,
+        )
+
+    matched: dict[str, Any] | None = None
+    stop_flag = {"stop": False}
+    prev_handlers: dict[signal.Signals, Any] = {}
+
+    def _on_sig(signum: int, _frame: Any) -> None:
+        stop_flag["stop"] = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_sig)
+        except (OSError, ValueError):
+            pass
+
+    watcher = _InotifyWatcher(events_dir)
+    try:
+        # Arm watcher and scan offsets AFTER registering lease so no reply slips through.
+        offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
+        while not stop_flag["stop"]:
+            ev, seen_after_key = _scan_for_match(
+                events_dir,
+                offsets,
+                topic_pattern=topic_pattern,
+                match_refs=refs_filter,
+                after_key=after_key,
+                seen_after_key=seen_after_key,
+                since_dt=since_dt,
+            )
+            if ev is not None:
+                matched = ev
+                if store is not None and waiter_id is not None:
+                    ev_key = str(ev.get("idempotency_key") or "")
+                    if ev_key:
+                        store.claim_waiter_match(waiter_id, ev_key, now_ts=time.time(), grace_seconds=120.0)
+                return matched
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0:
+                return None
+            watcher.wait(remaining)
+        return None
+    finally:
+        watcher.close()
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        if store is not None and waiter_id is not None and matched is None:
+            store.unregister_waiter(waiter_id)
+
+
+def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="busctl.py wait", description="Block via inotify until a matching event arrives")
+    ap.add_argument("--actor", required=True, help="Actor slug or canonical seat name")
+    ap.add_argument("--topic", action="append", default=[], help="Topic pattern (repeatable, comma-separated, prefix.*, or *)")
+    ap.add_argument("--ref", action="append", default=[], help="Ref filter key=val1[,val2] (repeatable)")
+    ap.add_argument("--after-key", help="Match only events strictly after this idempotency_key")
+    ap.add_argument("--since", help="Match only events strictly after this ISO-8601 timestamp")
+    ap.add_argument("--timeout", type=float, default=900.0, help="Timeout in seconds (default: 900)")
+    ap.add_argument("--no-lease", action="store_true", help="Do not register a router waiter lease")
+    ap.add_argument("--json", action="store_true", help="Output JSON (default)")
+    args = ap.parse_args(argv)
+
+    bus_dir = root if root is not None else chase.bus_root()
+    try:
+        catalog = inbox.load_catalog(bus_dir)
+        seat = inbox.require_known_actor(args.actor, catalog)
+        topic_pattern = parse_topic_patterns(args.topic)
+        match_refs = parse_ref_filters(args.ref)
+        since_dt = _parse_since(args.since)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_ERROR
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.timeout < 0:
+        print("--timeout must be >= 0", file=sys.stderr)
+        return EXIT_ERROR
+
+    ev = wait_for_event(
+        bus_dir,
+        seat=seat,
+        topic_pattern=topic_pattern,
+        match_refs=match_refs,
+        after_key=args.after_key,
+        since_dt=since_dt,
+        timeout_s=args.timeout,
+        use_lease=not args.no_lease,
+    )
+    if ev is None:
+        print(
+            json.dumps({
+                "status": "timeout",
+                "seat": seat,
+                "topic": topic_pattern,
+                "timeout": args.timeout,
+                "ts": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+            }),
+            file=sys.stderr,
+        )
+        return EXIT_TIMEOUT
+    print(json.dumps(ev, ensure_ascii=False))
+    return EXIT_MATCH
+
+
+if __name__ == "__main__":
+    sys.exit(wait_main())

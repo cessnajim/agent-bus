@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "triage_seat": "Grok Bot",
+  "seats": {
+    "Grok Bot": {
+      "owns": "Primary router, account/credential blockers, cross-cutting triage, and Jim escalations.",
+      "repos": [],
+      "intake": "agent.assist (action=requested) or work.owed (owner=triage)"
+    },
+    "Admin": {
+      "owns": "Catalog/schema administration, bus chase oversight, and household/day-ledger audits.",
+      "repos": [],
+      "intake": "work.owed (owner=Admin) or chase.owed"
+    },
+    "Antigravity": {
+      "owns": "PointCloudCraft, CORRIDOR/PCC plugins, local Fedora/GPU coding sessions, and internal PCC bug fixes.",
+      "repos": [
+        "northidaholabs/pointcloudcraft",
+        "northidaholabs/laz-to-dxf-plugins"
+      ],
+      "intake": "pcc.bug_reported (internal_agent) or work.owed"
+    },
+    "Claude Code": {
+      "owns": "Agent-bus and agent-tools infrastructure plus general Fedora coding sessions.",
+      "repos": [
+        "cessnajim/agent-bus",
+        "cessnajim/agent-tools"
+      ],
+      "intake": "work.owed"
+    },
+    "Grok CLI": {
+      "owns": "Ad-hoc Fedora coding sessions invoked via Grok CLI.",
+      "repos": [],
+      "intake": "work.owed"
+    },
+    "North Idaho Labs": {
+      "owns": "northidaholabs.com, CanopyLift 3D, and Latah Dispatch sites and copy implementation.",
+      "repos": [
+        "cessnajim/northidaholabs",
+        "cessnajim/canopylift-3d",
+        "cessnajim/latah-dispatch"
+      ],
+      "intake": "work.owed or critic.pass.outbound (lane=nil|north_idaho_labs)"
+    },
+    "NatureNet": {
+      "owns": "NatureNet site, data hub, and grant submissions.",
+      "repos": [
+        "cessnajim/naturenet-site",
+        "cessnajim/naturenetdatahub"
+      ],
+      "intake": "work.owed"
+    },
+    "Content Studio": {
+      "owns": "YouTube/RNN (weather-brief), Adobe Stock, shorts, SEO audits, and outbound media copy.",
+      "repos": [
+        "cessnajim/weather-brief"
+      ],
+      "intake": "work.owed or critic.pass.outbound (lane=youtube|shorts|adobe_stock)"
+    },
+    "OAWJ Shop": {
+      "owns": "Out and About With Jim shop orders, licensing outreach, and Stripe/storefront operations.",
+      "repos": [],
+      "intake": "work.owed or critic.pass.outbound (lane=oawj_licensing|exclusive|print)"
+    },
+    "Social Media": {
+      "owns": "Social posts and social engagement metrics.",
+      "repos": [],
+      "intake": "critic.pass.outbound (lane=social)"
+    },
+    "Writing Critic": {
+      "owns": "Reviews outbound copy, launch drafts, and FTE/marketplace packets before publish/send.",
+      "repos": [],
+      "intake": "work.owed (owner=Writing Critic, done=file_committed)"
+    },
+    "Outcome Critic": {
+      "owns": "Reviews decisions and post-hoc outcomes when a lane asks.",
+      "repos": [],
+      "intake": "work.owed (owner=Outcome Critic, done=file_committed)"
+    },
+    "Job Search": {
+      "owns": "FTE job pipeline, applications, parks, and reject learning loop.",
+      "repos": [],
+      "intake": "critic.pass (lane=fte) or fte.hold_cleared"
+    },
+    "Unemployment": {
+      "owns": "Weekly unemployment claims and work-search certification proof.",
+      "repos": [],
+      "intake": "Pulls fte.submit / ui.cert_filed"
+    },
+    "Consulting": {
+      "owns": "Marketplace pitches (Catalant, BTG, Evona, TrueBridge) and consulting leads.",
+      "repos": [],
+      "intake": "critic.pass.outbound (lane=marketplace|catalant)"
+    },
+    "Books": {
+      "owns": "Expense logging and subscription review.",
+      "repos": [],
+      "intake": "Pulls expense.logged / subs.review"
+    },
+    "Markets": {
+      "owns": "Research-only market tracking (exempt from bus silence checks).",
+      "repos": [],
+      "intake": "Off-bus / research"
+    },
+    "Travel & Personal": {
+      "owns": "Travel planning and personal scheduling events.",
+      "repos": [],
+      "intake": "travel.*"
+    }
+  },
+  "kind_routes": {
+    "account": {
+      "topic": "agent.assist",
+      "owner": "Grok Bot",
+      "description": "Account info, billing/DNS/registry changes, or credential access blockers.",
+      "wait_topic": "agent.assist",
+      "wait_refs": {
+        "request_id": "<request_id>",
+        "action": "resolved,blocked_on_jim"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic agent.assist --actor {actor} --key agent-assist-<slug>-req --ref request_id=<slug> --ref requester='{actor}' --ref helper='Grok Bot' --ref action=requested --ref service=<service> --note '<non-secret request>'"
+    },
+    "pcc_bug": {
+      "topic": "pcc.bug_reported",
+      "owner": "Antigravity",
+      "description": "Internal PointCloudCraft bug report (triggers standing immediate-fix flow).",
+      "wait_topic": "pcc.bug_reported",
+      "wait_refs": {
+        "bug_id": "<bug_id>",
+        "action": "triage_update"
+      },
+      "template": "~/Projects/agent-bus/bin/pcc_bug_bridge.py report --actor {actor} --severity <blocker|high|medium|low> --component <component> --title '<summary>' --description '<expected vs actual>' --repro '<step>' --error '<snippet>'"
+    },
+    "copy_review": {
+      "topic": "work.owed",
+      "owner": "Writing Critic",
+      "description": "Outbound copy, launch post, or packet needing Writing Critic review.",
+      "wait_topic": "critic.pass,critic.pass.outbound,critic.revise,work.done",
+      "wait_refs": {
+        "work_id": "<work_id>"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='Writing Critic' --ref repo={repo} --ref done=file_committed --ref path=<review-path> --note '<what to review>'"
+    },
+    "decision_review": {
+      "topic": "work.owed",
+      "owner": "Outcome Critic",
+      "description": "Decision or outcome review requested by a lane.",
+      "wait_topic": "outcome.verdict,work.done",
+      "wait_refs": {
+        "work_id": "<work_id>"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='Outcome Critic' --ref repo={repo} --ref done=file_committed --ref path=<verdict-path> --note '<decision to review>'"
+    },
+    "code": {
+      "topic": "work.owed",
+      "owner": "auto",
+      "description": "Repository code change or PR (owner resolved from catalog/routing.json repo map, else triage seat).",
+      "wait_topic": "work.done",
+      "wait_refs": {
+        "work_id": "<work_id>"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='{owner}' --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<what is wanted and what to leave alone>'"
+    },
+    "deploy": {
+      "topic": "work.owed",
+      "owner": "auto",
+      "description": "Public site PR review/deploy handoff (owner resolved from repo map, else triage seat).",
+      "wait_topic": "site.deployed,work.done",
+      "wait_refs": {
+        "work_id": "<work_id>"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='{owner}' --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<deploy scope and verification checks>'"
+    },
+    "triage": {
+      "topic": "work.owed",
+      "owner": "Grok Bot",
+      "description": "Cross-cutting or unclear work routed to the primary triage seat.",
+      "wait_topic": "work.done",
+      "wait_refs": {
+        "work_id": "<work_id>"
+      },
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='Grok Bot' --ref repo={repo} --ref done=file_committed --ref path=<path> --note '<context and question>'"
+    }
+  }
+}

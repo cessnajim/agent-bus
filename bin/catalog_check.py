@@ -26,7 +26,7 @@ def _alias_key(name) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(name).casefold())
 
 
-def findings(catalog: dict) -> list[str]:
+def findings(catalog: dict, routing_doc: dict | None = None) -> list[str]:
     out: list[str] = []
     ext = catalog.get("external_actors")
     if not isinstance(ext, dict):
@@ -132,6 +132,14 @@ def findings(catalog: dict) -> list[str]:
     for tname, tmeta in topics.items():
         if isinstance(tmeta, dict) and "dormant" in tmeta and not isinstance(tmeta["dormant"], bool):
             out.append(f"{tname}: dormant must be a boolean")
+
+    if routing_doc is None:
+        rpath = ROOT / "catalog" / "routing.json"
+        if rpath.is_file():
+            routing_doc = json.loads(rpath.read_text(encoding="utf-8"))
+    if routing_doc is not None:
+        import routing
+        out.extend(routing.validate_routing(catalog, routing_doc))
 
     return out
 

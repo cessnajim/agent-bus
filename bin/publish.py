@@ -148,6 +148,33 @@ def publish_event(
     refs_clean: dict[str, Any] = {
         k: _normalize_ref_value(v) for k, v in (refs or {}).items() if v is not None
     }
+    if topic in ("work.owed", "agent.assist"):
+        target_ref = "owner" if topic == "work.owed" else "helper"
+        if target_ref in refs_clean:
+            import inbox
+            import routing
+            raw_target = str(refs_clean[target_ref]).strip()
+            routing_doc = routing.load_routing(bus_dir)
+            low_target = raw_target.lower()
+            if low_target == "auto":
+                if topic == "work.owed":
+                    resolved_target, _ = routing.resolve_repo_owner(str(refs_clean.get("repo") or ""), routing_doc)
+                else:
+                    resolved_target = routing.triage_seat(routing_doc)
+                refs_clean[target_ref] = resolved_target
+            elif low_target == "triage":
+                refs_clean[target_ref] = routing.triage_seat(routing_doc)
+            else:
+                known_raw = inbox.known_actor_names(catalog)
+                known_canon = {inbox.canonical_actor(n, catalog) for n in known_raw}
+                cand_canon = inbox.canonical_actor(raw_target, catalog)
+                if raw_target not in known_raw and cand_canon not in known_canon:
+                    valid_seats = ", ".join(sorted(catalog.get("agents") or {}))
+                    raise PublishError(
+                        f"unknown {target_ref} {raw_target!r} for {topic}; valid seats: {valid_seats} (or 'auto' / 'triage')",
+                        exit_code=2,
+                    )
+                refs_clean[target_ref] = cand_canon
     parent_hop_raw = os.environ.get("AGENT_BUS_PARENT_HOP", "").strip()
     if parent_hop_raw:
         try:
@@ -400,6 +427,24 @@ def publish_event(
     if result_chase_error:
         result["chase_clear_error"] = result_chase_error
 
+    # Best-effort Herdr pane affinity recording so replies prefer the originating pane.
+    herdr_session = os.environ.get("HERDR_SESSION", "").strip()
+    herdr_pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if herdr_session and herdr_pane_id:
+        corr_keys = [
+            f"{rk}:{refs_clean[rk]}"
+            for rk in ("work_id", "request_id", "bug_id")
+            if refs_clean.get(rk)
+        ]
+        if corr_keys:
+            try:
+                import router_store
+                aff_store = router_store.RouterStore(state_dir / "router")
+                for ck in corr_keys:
+                    aff_store.record_pane_affinity(ck, canon_actor, herdr_session, herdr_pane_id)
+            except Exception:
+                pass
+
     # Post-publish hooks (non-duplicate only). Failures are reported but do not
     # roll back the bus event — publish still exits 0.
     should_skip_hooks = (os.environ.get("AGENT_BUS_SKIP_HOOKS") == "1") if skip_hooks is None else bool(skip_hooks)
@@ -443,7 +488,8 @@ def main() -> int:
         if exc.payload is not None:
             print(json.dumps(exc.payload, indent=2, ensure_ascii=False))
             return exc.exit_code
-        raise SystemExit(str(exc)) from exc
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0

@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""Acceptance and regression tests for ephemeral wait, waiter leases, Herdr pane affinity,
+and self-describing routing directory (docs/ephemeral-wait-and-routing.md).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+
+import bus_router  # noqa: E402
+import catalog_check  # noqa: E402
+import publish  # noqa: E402
+import router_store  # noqa: E402
+
+
+def _make_bus_root(tmp_dir: Path) -> Path:
+    root = tmp_dir / "bus"
+    shutil.copytree(ROOT / "catalog", root / "catalog")
+    (root / "events").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "router").mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _base_router_config() -> dict[str, Any]:
+    return {
+        "max_hops": 3,
+        "rate_window_seconds": 300,
+        "max_wakes_per_window": 10,
+        "repo_roots": {
+            "northidaholabs/pointcloudcraft": "/tmp/pcc",
+            "cessnajim/agent-bus": "/tmp/agent-bus",
+        },
+        "topic_routes": {
+            "agent.assist": [
+                {
+                    "targets": ["refs.requester"],
+                    "when_refs": {"action": ["resolved", "blocked_on_jim"]},
+                },
+                {
+                    "targets": ["refs.helper"],
+                    "when_refs": {"action": "requested"},
+                },
+            ],
+        },
+        "seats": {
+            "Grok Bot": {
+                "adapter": "webhook",
+                "agent_id": "bedb13fb-aecb-4e5a-840d-523a921d977a",
+                "url": "http://127.0.0.1:9/hook",
+                "timeout": 5,
+            },
+            "Antigravity": {
+                "adapter": "cli_oneshot",
+                "command": ["/bin/echo", "{prompt}"],
+                "timeout": 10,
+                "herdr_agents": ["agy"],
+                "herdr_bin": "/usr/bin/false",
+            },
+            "Claude Code": {
+                "adapter": "cli_oneshot",
+                "command": ["/bin/echo", "{prompt}"],
+                "timeout": 10,
+                "herdr_agents": ["claude"],
+                "herdr_bin": "/usr/bin/false",
+            },
+            "North Idaho Labs": {
+                "adapter": "webhook",
+                "agent_id": "cd904b26-f530-418d-bffc-39c46a0451e5",
+                "relay_via": "Grok Bot",
+                "topics": ["work.owed"],
+            },
+        },
+        "retry": {"max_attempts": 4, "base_delay_seconds": 60, "max_delay_seconds": 3600, "max_entries": 200},
+    }
+
+
+def _env(root: Path, **extra: str) -> dict[str, str]:
+    e = dict(os.environ)
+    e["AGENT_BUS_ROOT"] = str(root)
+    e["AGENT_BUS_SKIP_HOOKS"] = "1"
+    e.pop("HERDR_SESSION", None)
+    e.pop("HERDR_PANE_ID", None)
+    e.update(extra)
+    return e
+
+
+def _run_busctl(root: Path, *args: str, timeout: float = 15, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "busctl.py"), *args],
+        capture_output=True,
+        text=True,
+        env=_env(root, **(extra_env or {})),
+        cwd=str(root),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _run_publish(root: Path, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "publish.py"), *args],
+        capture_output=True,
+        text=True,
+        env=_env(root, **(extra_env or {})),
+        cwd=str(root),
+        timeout=15,
+        check=False,
+    )
+
+
+def _wait_rows(root: Path) -> list[dict[str, Any]]:
+    db = root / "state" / "router" / "router.db"
+    if not db.exists():
+        return []
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM waiters").fetchall()]
+    finally:
+        conn.close()
+
+
+class TestEphemeralWait(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = _make_bus_root(Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_inotify_wakeup_on_matching_event(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=req1",
+                "--ref", "action=resolved,blocked_on_jim",
+                "--timeout", "10",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        t0 = time.monotonic()
+
+        def _pub_later() -> None:
+            time.sleep(0.25)
+            # Publish a non-matching event first to ensure wait filters properly.
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="agent-assist-other-resolved",
+                refs={"request_id": "other", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="agent-assist-req1-resolved",
+                refs={"request_id": "req1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                note="done",
+                root=self.root,
+                skip_hooks=True,
+            )
+
+        t = threading.Thread(target=_pub_later, daemon=True)
+        t.start()
+        try:
+            out, err = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            t.join(timeout=2)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(proc.returncode, 0, f"stderr={err!r}")
+        ev = json.loads(out)
+        self.assertEqual(ev["idempotency_key"], "agent-assist-req1-resolved")
+        self.assertLess(elapsed, 2.0)
+
+    def test_after_key_matches_preexisting_reply_immediately(self) -> None:
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Antigravity",
+            key="k-req",
+            refs={"request_id": "req2", "requester": "Antigravity", "helper": "Grok Bot", "action": "requested", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-reply",
+            refs={"request_id": "req2", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        res = _run_busctl(
+            self.root,
+            "wait",
+            "--actor", "antigravity",
+            "--topic", "agent.assist",
+            "--ref", "request_id=req2",
+            "--ref", "action=resolved",
+            "--after-key", "k-req",
+            "--timeout", "5",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        ev = json.loads(res.stdout)
+        self.assertEqual(ev["idempotency_key"], "k-reply")
+
+    def test_partial_jsonl_line_waits_for_newline(self) -> None:
+        ev_file = self.root / "events" / "2026-12-30.jsonl"
+        full_ev = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T12:00:00-08:00",
+            "idempotency_key": "k-partial",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "rp", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            "state_delta": {},
+        }
+        line = json.dumps(full_ev) + "\n"
+        split_at = len(line) // 2
+        ev_file.write_text(line[:split_at], encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=rp",
+                "--since", "2026-12-30T00:00:00-08:00",
+                "--timeout", "5",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+
+        def _finish_line() -> None:
+            time.sleep(0.25)
+            with ev_file.open("a", encoding="utf-8") as fh:
+                fh.write(line[split_at:])
+                fh.flush()
+
+        t = threading.Thread(target=_finish_line, daemon=True)
+        t.start()
+        try:
+            out, err = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            t.join(timeout=2)
+        self.assertEqual(proc.returncode, 0, f"stderr={err!r}")
+        self.assertEqual(json.loads(out)["idempotency_key"], "k-partial")
+
+    def test_timeout_exits_124_and_unregisters_waiter(self) -> None:
+        res = _run_busctl(
+            self.root,
+            "wait",
+            "--actor", "antigravity",
+            "--topic", "agent.assist",
+            "--ref", "request_id=never",
+            "--timeout", "0.3",
+        )
+        self.assertEqual(res.returncode, 124, res.stderr)
+        self.assertEqual(_wait_rows(self.root), [])
+
+
+class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = _make_bus_root(Path(self._tmp.name))
+        self.state_dir = self.root / "state" / "router"
+        self.store = router_store.RouterStore(self.state_dir)
+        self.cfg = _base_router_config()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_live_matching_waiter_suppresses_router(self) -> None:
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-live",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["r1"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+        )
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-r1-res",
+            refs={"request_id": "r1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+        self.assertEqual(calls, [])
+        self.assertEqual([(r.seat, r.adapter, r.status) for r in results], [("Antigravity", "waiter", "handled_by_waiter")])
+
+    def test_non_matching_ref_does_not_suppress_router(self) -> None:
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-r1",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["r1"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+        )
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-r2-res",
+            refs={"request_id": "r2", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.seat, r.status) for r in results], [("Antigravity", "delivered")])
+
+    def test_claimed_waiter_suppresses_even_after_pid_exits(self) -> None:
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-claimed",
+            seat="Antigravity",
+            pid=99999999,
+            topic="agent.assist",
+            match_refs={"request_id": ["r3"]},
+            expires_at=now + 60,
+            now_ts=now,
+        )
+        self.store.claim_waiter_match("w-claimed", "k-r3-res", now_ts=now, grace_seconds=120)
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-r3-res",
+            refs={"request_id": "r3", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+        self.assertEqual(calls, [])
+        self.assertEqual([(r.seat, r.adapter, r.status) for r in results], [("Antigravity", "waiter", "handled_by_waiter")])
+
+    def test_dead_pid_or_expired_waiter_falls_back_to_router(self) -> None:
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-dead",
+            seat="Antigravity",
+            pid=99999998,
+            topic="agent.assist",
+            match_refs={"request_id": ["r4"]},
+            expires_at=now + 60,
+            now_ts=now,
+        )
+        self.store.register_waiter(
+            waiter_id="w-exp",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["r4"]},
+            expires_at=now - 10,
+            now_ts=now - 20,
+        )
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-r4-res",
+            refs={"request_id": "r4", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, run_cmd=fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.seat, r.status) for r in results], [("Antigravity", "delivered")])
+        self.assertEqual(_wait_rows(self.root), [])
+
+    def test_write_state_tx_preserves_waiters_and_pane_affinity(self) -> None:
+        now = time.time()
+        self.store.register_waiter(
+            waiter_id="w-keep",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="work.done",
+            match_refs={"work_id": ["w1"]},
+            expires_at=now + 120,
+            now_ts=now,
+        )
+        self.store.record_pane_affinity("work_id:w1", "Antigravity", "dev", "pane-7", now_ts=now)
+        self.store.save_state(
+            cursor={"file": "2026-12-30.jsonl", "line": 3},
+            delivered={"keys": {"a::b": "2026-12-30T00:00:00+00:00"}, "recent_wakes": {}},
+            failed={"entries": {}, "alerted": [], "evicted": 0},
+        )
+        self.assertEqual(len(_wait_rows(self.root)), 1)
+        self.assertEqual(self.store.lookup_pane_affinity(["work_id:w1"], "Antigravity", now_ts=now), ("dev", "pane-7"))
+
+
+class TestHerdrPaneAffinity(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = _make_bus_root(Path(self._tmp.name))
+        self.store = router_store.RouterStore(self.root / "state" / "router")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _mock_herdr_runner(self, panes: list[dict[str, Any]], prompted: list[tuple[str, str]]):
+        def runner(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            args = cmd[1:]
+            if args[:3] == ["session", "list", "--json"]:
+                return 0, json.dumps({"sessions": [{"name": "dev", "running": True}]})
+            if args[:4] == ["--session", "dev", "agent", "list"]:
+                return 0, json.dumps({"result": {"agents": panes}})
+            if args[:4] == ["--session", "dev", "agent", "get"]:
+                pane_id = args[4]
+                for p in panes:
+                    if p["pane_id"] == pane_id:
+                        return 0, json.dumps({"result": {"agent": p}})
+                return 1, "{}"
+            if args[:5] == ["--session", "dev", "pane", "process-info", "--pane"]:
+                return 0, json.dumps({"result": {"process_info": {"foreground_processes": [{"name": "claude", "argv": ["claude"]}]}}})
+            if args[:4] == ["--session", "dev", "agent", "prompt"]:
+                prompted.append((args[1], args[4]))
+                return 0, json.dumps({"ok": True})
+            return 1, f"unexpected cmd: {cmd}"
+
+        return runner
+
+    def test_publish_records_affinity_and_herdr_prefers_origin_pane(self) -> None:
+        res = _run_publish(
+            self.root,
+            "--topic", "agent.assist",
+            "--actor", "claude-code",
+            "--key", "k-req-9",
+            "--ref", "request_id=req-9",
+            "--ref", "requester=Claude Code",
+            "--ref", "helper=Grok Bot",
+            "--ref", "action=requested",
+            "--ref", "service=dns",
+            extra_env={"HERDR_SESSION": "dev", "HERDR_PANE_ID": "pane-2"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            self.store.lookup_pane_affinity(["request_id:req-9"], "Claude Code"),
+            ("dev", "pane-2"),
+        )
+
+        reply = {
+            "topic": "agent.assist",
+            "actor": "Grok Bot",
+            "idempotency_key": "k-res-9",
+            "refs": {"request_id": "req-9", "requester": "Claude Code", "helper": "Grok Bot", "action": "resolved", "service": "dns"},
+        }
+        cfg = _base_router_config()
+        seat_cfg = {"adapter": "herdr_pane", "herdr_agents": ["claude"], "herdr_bin": "herdr"}
+        panes = [
+            {"pane_id": "pane-1", "agent": "claude", "agent_status": "idle", "interactive_ready": True, "cwd": "/tmp/agent-bus"},
+            {"pane_id": "pane-2", "agent": "claude", "agent_status": "idle", "interactive_ready": True, "cwd": "/tmp/agent-bus"},
+        ]
+        prompted: list[tuple[str, str]] = []
+        dr = bus_router._deliver_herdr(reply, "Claude Code", seat_cfg, "herdr_pane", cfg, self._mock_herdr_runner(panes, prompted), state_root=self.root)
+        self.assertEqual(dr.status, "delivered")
+        self.assertEqual(prompted, [("dev", "pane-2")])
+
+        # When preferred pane is busy, fall back cleanly to pane-1.
+        panes_busy = [
+            {"pane_id": "pane-1", "agent": "claude", "agent_status": "idle", "interactive_ready": True, "cwd": "/tmp/agent-bus"},
+            {"pane_id": "pane-2", "agent": "claude", "agent_status": "running", "interactive_ready": True, "cwd": "/tmp/agent-bus"},
+        ]
+        prompted_fb: list[tuple[str, str]] = []
+        dr_fb = bus_router._deliver_herdr(reply, "Claude Code", seat_cfg, "herdr_pane", cfg, self._mock_herdr_runner(panes_busy, prompted_fb), state_root=self.root)
+        self.assertEqual(dr_fb.status, "delivered")
+        self.assertEqual(prompted_fb, [("dev", "pane-1")])
+
+
+class TestRoutingDirectoryAndValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = _make_bus_root(Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_catalog_check_validates_routing_json(self) -> None:
+        catalog = json.loads((ROOT / "catalog" / "topics.json").read_text())
+        self.assertEqual(catalog_check.findings(catalog), [])
+
+        import routing  # noqa: E402
+        bad = {"version": 1, "triage_seat": "NoSuchSeat", "seats": {"Ghost": {"owns": "x"}}, "kind_routes": {"k": {"topic": "work.owed", "owner": "Phantom"}}}
+        errs = routing.validate_routing(catalog, bad)
+        self.assertTrue(any("NoSuchSeat" in e for e in errs), errs)
+        self.assertTrue(any("Ghost" in e for e in errs), errs)
+        self.assertTrue(any("Phantom" in e for e in errs), errs)
+
+    def test_roster_and_route_cli(self) -> None:
+        r_txt = _run_busctl(self.root, "roster")
+        self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+        self.assertIn("Antigravity", r_txt.stdout)
+        self.assertIn("Grok Bot", r_txt.stdout)
+
+        r_json = _run_busctl(self.root, "roster", "--json")
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        rows = json.loads(r_json.stdout)
+        self.assertTrue(any(row["seat"] == "Antigravity" for row in rows))
+
+        for kind, repo, expected_owner, expected_topic in [
+            ("account", "", "Grok Bot", "agent.assist"),
+            ("pcc_bug", "", "Antigravity", "pcc.bug_reported"),
+            ("copy_review", "", "Writing Critic", "work.owed"),
+            ("code", "northidaholabs/pointcloudcraft", "Antigravity", "work.owed"),
+            ("code", "unknown/repo", "Grok Bot", "work.owed"),
+        ]:
+            with self.subTest(kind=kind, repo=repo):
+                args = ["route", "--kind", kind, "--json"]
+                if repo:
+                    args += ["--repo", repo]
+                res = _run_busctl(self.root, *args)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                doc = json.loads(res.stdout)
+                self.assertEqual(doc["owner"], expected_owner)
+                self.assertEqual(doc["topic"], expected_topic)
+                self.assertIn("publish_template", doc)
+
+        bad = _run_busctl(self.root, "route", "--kind", "nonexistent_kind")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("account", bad.stderr)
+
+    def test_publish_auto_triage_and_strict_validation(self) -> None:
+        p_auto = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "claude-code",
+            "--key", "w-auto-pcc",
+            "--ref", "work_id=w-auto-pcc",
+            "--ref", "owner=auto",
+            "--ref", "repo=northidaholabs/pointcloudcraft",
+            "--ref", "done=pr_merged",
+            "--ref", "pr=https://github.com/northidaholabs/pointcloudcraft/pull/1",
+        )
+        self.assertEqual(p_auto.returncode, 0, p_auto.stderr)
+        self.assertEqual(json.loads(p_auto.stdout)["event"]["refs"]["owner"], "Antigravity")
+
+        p_auto_unk = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "claude-code",
+            "--key", "w-auto-unk",
+            "--ref", "work_id=w-auto-unk",
+            "--ref", "owner=auto",
+            "--ref", "repo=someone/unknown",
+            "--ref", "done=pr_merged",
+        )
+        self.assertEqual(p_auto_unk.returncode, 0, p_auto_unk.stderr)
+        self.assertEqual(json.loads(p_auto_unk.stdout)["event"]["refs"]["owner"], "Grok Bot")
+
+        p_triage = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "claude-code",
+            "--key", "w-triage",
+            "--ref", "work_id=w-triage",
+            "--ref", "owner=triage",
+            "--ref", "repo=cessnajim/agent-bus",
+            "--ref", "done=pr_merged",
+        )
+        self.assertEqual(p_triage.returncode, 0, p_triage.stderr)
+        self.assertEqual(json.loads(p_triage.stdout)["event"]["refs"]["owner"], "Grok Bot")
+
+        p_bad = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "claude-code",
+            "--key", "w-bad-owner",
+            "--ref", "work_id=w-bad-owner",
+            "--ref", "owner=made-up-seat",
+            "--ref", "repo=cessnajim/agent-bus",
+            "--ref", "done=pr_merged",
+        )
+        self.assertEqual(p_bad.returncode, 2)
+        self.assertIn("Grok Bot", p_bad.stderr)
+        # Ensure bad event was NOT appended.
+        ev_text = "".join(p.read_text() for p in (self.root / "events").glob("*.jsonl"))
+        self.assertNotIn("w-bad-owner", ev_text)
+
+        p_assist_auto = _run_publish(
+            self.root,
+            "--topic", "agent.assist",
+            "--actor", "claude-code",
+            "--key", "a-auto",
+            "--ref", "request_id=ra1",
+            "--ref", "requester=Claude Code",
+            "--ref", "helper=auto",
+            "--ref", "action=requested",
+            "--ref", "service=dns",
+        )
+        self.assertEqual(p_assist_auto.returncode, 0, p_assist_auto.stderr)
+        self.assertEqual(json.loads(p_assist_auto.stdout)["event"]["refs"]["helper"], "Grok Bot")
+
+        p_assist_bad = _run_publish(
+            self.root,
+            "--topic", "agent.assist",
+            "--actor", "claude-code",
+            "--key", "a-bad",
+            "--ref", "request_id=ra2",
+            "--ref", "requester=Claude Code",
+            "--ref", "helper=made-up-seat",
+            "--ref", "action=requested",
+            "--ref", "service=dns",
+        )
+        self.assertEqual(p_assist_bad.returncode, 2)
+        self.assertIn("Grok Bot", p_assist_bad.stderr)
+
+    def test_router_resolves_triage_and_preserves_unroutable_owner(self) -> None:
+        cfg = _base_router_config()
+        catalog = json.loads((ROOT / "catalog" / "topics.json").read_text())
+        ev_triage = {"topic": "work.owed", "actor": "Claude Code", "idempotency_key": "t1", "refs": {"owner": "triage"}}
+        targets, diags = bus_router.resolve_targets_detailed(ev_triage, cfg, catalog=catalog)
+        self.assertEqual(targets, ["Grok Bot"])
+        self.assertEqual(diags, [])
+
+        ev_unknown = {"topic": "work.owed", "actor": "Claude Code", "idempotency_key": "t2", "refs": {"owner": "totally-nonexistent-agent"}}
+        targets_u, diags_u = bus_router.resolve_targets_detailed(ev_unknown, cfg, catalog=catalog)
+        self.assertEqual(targets_u, [])
+        self.assertEqual([d.status for d in diags_u], ["unroutable_owner"])
+
+    def test_build_prompt_includes_funnel_footer(self) -> None:
+        ev = {
+            "topic": "work.owed",
+            "actor": "Grok Bot",
+            "idempotency_key": "k-footer",
+            "refs": {"work_id": "wf", "owner": "Antigravity", "repo": "northidaholabs/pointcloudcraft", "done": "pr_merged"},
+            "note": "Do the thing.",
+        }
+        prompt = bus_router.build_prompt(ev, "Antigravity")
+        self.assertIn("busctl.py route", prompt)
+        self.assertIn("busctl.py roster", prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()

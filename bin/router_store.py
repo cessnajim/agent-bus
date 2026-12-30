@@ -41,7 +41,101 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_seat_status ON jobs(seat, status);
+CREATE TABLE IF NOT EXISTS waiters (
+    waiter_id TEXT PRIMARY KEY,
+    seat TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    match_refs_json TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    claimed_event_key TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
+CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);
+CREATE TABLE IF NOT EXISTS pane_affinity (
+    corr_key TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    herdr_session TEXT NOT NULL,
+    pane_id TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (corr_key, seat)
+);
+CREATE INDEX IF NOT EXISTS idx_pane_affinity_expires ON pane_affinity(expires_at);
 """
+
+
+def _norm_ref_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _topic_matches_pattern(topic: str, topic_pattern: str) -> bool:
+    patterns = [p.strip() for p in str(topic_pattern or "*").split(",") if p.strip()]
+    if not patterns:
+        return True
+    for pat in patterns:
+        if pat == "*" or pat == topic:
+            return True
+        if pat.endswith(".*") and topic.startswith(pat[:-1]):
+            return True
+    return False
+
+
+def event_matches_waiter(
+    event: dict[str, Any],
+    topic_pattern: str,
+    match_refs: dict[str, list[str]] | None,
+) -> bool:
+    topic = str(event.get("topic") or "").strip()
+    if not _topic_matches_pattern(topic, topic_pattern):
+        return False
+    if not match_refs:
+        return True
+    refs = event.get("refs") or {}
+    if not isinstance(refs, dict):
+        return False
+    for key, allowed_vals in match_refs.items():
+        if key not in refs:
+            return False
+        actual = _norm_ref_value(refs[key])
+        allowed_norm = [_norm_ref_value(v) for v in allowed_vals]
+        if actual not in allowed_norm:
+            return False
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # Reject zombie processes on Linux.
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 2 :].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    # Guard against PID reuse by verifying cmdline looks like a python/bus waiter.
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw_cmd = cmdline_path.read_text(encoding="utf-8", errors="replace").lower()
+        if raw_cmd and not any(tok in raw_cmd for tok in ("python", "busctl", "bus_wait", "pytest", "unittest")):
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _atomic_write_json(path: Path, doc: dict[str, Any], *, mode: int | None = None) -> None:
@@ -238,7 +332,8 @@ def _write_state_tx(
 
 def _read_state_tx(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     meta_rows = {row["key"]: json.loads(row["value_json"]) for row in conn.execute("SELECT key, value_json FROM meta")}
-    cursor = meta_rows.get("cursor") if isinstance(meta_rows.get("cursor"), dict) else {"file": "", "line": 0}
+    raw_cursor = meta_rows.get("cursor")
+    cursor: dict[str, Any] = raw_cursor if isinstance(raw_cursor, dict) else {"file": "", "line": 0}
     recent_wakes = meta_rows.get("recent_wakes") if isinstance(meta_rows.get("recent_wakes"), dict) else {}
     alerted = meta_rows.get("alerted") if isinstance(meta_rows.get("alerted"), list) else []
     evicted = int(meta_rows.get("evicted", 0))
@@ -448,3 +543,209 @@ class RouterStore:
             conn.close()
         if write_snapshot:
             _atomic_write_json(self.cursor_path, cursor)
+
+    def register_waiter(
+        self,
+        *,
+        waiter_id: str,
+        seat: str,
+        pid: int,
+        topic: str,
+        match_refs: dict[str, list[str]],
+        expires_at: float,
+        now_ts: float | None = None,
+    ) -> None:
+        now = time.time() if now_ts is None else float(now_ts)
+        conn = _open_conn(self.db_path, create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
+                conn.execute(
+                    "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, created_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?) "
+                    "ON CONFLICT(waiter_id) DO UPDATE SET "
+                    "seat=excluded.seat, pid=excluded.pid, topic=excluded.topic, "
+                    "match_refs_json=excluded.match_refs_json, expires_at=excluded.expires_at, "
+                    "claimed_event_key=NULL",
+                    (
+                        str(waiter_id),
+                        str(seat),
+                        int(pid),
+                        str(topic or "*"),
+                        json.dumps(match_refs or {}),
+                        float(expires_at),
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def unregister_waiter(self, waiter_id: str) -> None:
+        if not self.db_path.is_file():
+            return
+        conn = _open_conn(self.db_path, create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM waiters WHERE waiter_id = ? AND claimed_event_key IS NULL",
+                    (str(waiter_id),),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def claim_waiter_match(
+        self,
+        waiter_id: str,
+        event_key: str,
+        *,
+        now_ts: float | None = None,
+        grace_seconds: float = 120.0,
+    ) -> None:
+        if not self.db_path.is_file():
+            return
+        now = time.time() if now_ts is None else float(now_ts)
+        conn = _open_conn(self.db_path, create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE waiters SET claimed_event_key = ?, expires_at = ? WHERE waiter_id = ?",
+                    (str(event_key), now + max(1.0, float(grace_seconds)), str(waiter_id)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def find_matching_waiter(
+        self,
+        seat: str,
+        event: dict[str, Any],
+        *,
+        now_ts: float | None = None,
+        read_only: bool = False,
+    ) -> dict[str, Any] | None:
+        if not self.db_path.is_file():
+            return None
+        now = time.time() if now_ts is None else float(now_ts)
+        event_key = str(event.get("idempotency_key") or "")
+        conn = _open_conn(self.db_path, create=not read_only, allow_immutable=read_only)
+        try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='waiters'"
+            ).fetchone()
+            if not has_table:
+                return None
+            if not read_only:
+                conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
+            # First check claimed waiters for this exact event key (survives fast waiter exit).
+            if event_key:
+                claimed_row = conn.execute(
+                    "SELECT waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key "
+                    "FROM waiters WHERE seat = ? AND claimed_event_key = ? AND expires_at > ? LIMIT 1",
+                    (str(seat), event_key, now),
+                ).fetchone()
+                if claimed_row is not None:
+                    return dict(claimed_row)
+            rows = conn.execute(
+                "SELECT waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key "
+                "FROM waiters WHERE seat = ? AND claimed_event_key IS NULL AND expires_at > ? "
+                "ORDER BY created_at DESC",
+                (str(seat), now),
+            ).fetchall()
+            dead_ids: list[str] = []
+            matched: dict[str, Any] | None = None
+            for row in rows:
+                pid = int(row["pid"])
+                if not _pid_alive(pid):
+                    dead_ids.append(str(row["waiter_id"]))
+                    continue
+                try:
+                    match_refs = json.loads(row["match_refs_json"])
+                except json.JSONDecodeError:
+                    dead_ids.append(str(row["waiter_id"]))
+                    continue
+                if matched is None and event_matches_waiter(event, str(row["topic"]), match_refs):
+                    matched = dict(row)
+            if dead_ids and not read_only:
+                conn.executemany("DELETE FROM waiters WHERE waiter_id = ?", [(wid,) for wid in dead_ids])
+            return matched
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            conn.close()
+
+    def record_pane_affinity(
+        self,
+        corr_key: str,
+        seat: str,
+        herdr_session: str,
+        pane_id: str,
+        *,
+        now_ts: float | None = None,
+        ttl_seconds: float = 7 * 86400,
+    ) -> None:
+        now = time.time() if now_ts is None else float(now_ts)
+        conn = _open_conn(self.db_path, create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM pane_affinity WHERE expires_at <= ?", (now,))
+                conn.execute(
+                    "INSERT INTO pane_affinity(corr_key, seat, herdr_session, pane_id, updated_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(corr_key, seat) DO UPDATE SET "
+                    "herdr_session=excluded.herdr_session, pane_id=excluded.pane_id, "
+                    "updated_at=excluded.updated_at, expires_at=excluded.expires_at",
+                    (str(corr_key), str(seat), str(herdr_session), str(pane_id), now, now + float(ttl_seconds)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def lookup_pane_affinity(
+        self,
+        corr_keys: list[str],
+        seat: str,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[str, str] | None:
+        if not corr_keys or not self.db_path.is_file():
+            return None
+        now = time.time() if now_ts is None else float(now_ts)
+        conn = _open_conn(self.db_path, create=False, allow_immutable=True)
+        try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pane_affinity'"
+            ).fetchone()
+            if not has_table:
+                return None
+            placeholders = ",".join("?" for _ in corr_keys)
+            row = conn.execute(
+                f"SELECT herdr_session, pane_id FROM pane_affinity "
+                f"WHERE seat = ? AND expires_at > ? AND corr_key IN ({placeholders}) "
+                f"ORDER BY updated_at DESC LIMIT 1",
+                [str(seat), now, *[str(k) for k in corr_keys]],
+            ).fetchone()
+            if row is None:
+                return None
+            return str(row["herdr_session"]), str(row["pane_id"])
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            conn.close()
