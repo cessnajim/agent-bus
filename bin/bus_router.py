@@ -182,11 +182,28 @@ def _load_catalog_for_router(root: Path | None = None) -> dict[str, Any]:
     return {}
 
 
+def _load_routing_for_router(root: Path | None = None) -> dict[str, Any]:
+    candidates = []
+    if root is not None:
+        candidates.append(root / "catalog" / "routing.json")
+    candidates.append(Path(__file__).resolve().parent.parent / "catalog" / "routing.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
 def resolve_targets_detailed(
     event: dict[str, Any],
     config: dict[str, Any],
     *,
     catalog: dict[str, Any] | None = None,
+    routing_doc: dict[str, Any] | None = None,
 ) -> tuple[list[str], list["DeliveryResult"]]:
     """Determine which configured seats should be woken and any diagnostic skips."""
     topic = str(event.get("topic", "")).strip()
@@ -289,7 +306,8 @@ def resolve_targets_detailed(
         if tn in EXCLUDED_SEATS:
             continue
         if tn == "triage":
-            t = routing.triage_seat(None)
+            r_doc = routing_doc if routing_doc is not None else _load_routing_for_router()
+            t = routing.triage_seat(r_doc)
             tn = _norm_seat(t)
         canon = seat_by_norm.get(tn)
         cat_canon = chase.canonical_name(t, cat) if cat else ""
@@ -348,9 +366,10 @@ def resolve_targets(
     config: dict[str, Any],
     *,
     catalog: dict[str, Any] | None = None,
+    routing_doc: dict[str, Any] | None = None,
 ) -> list[str]:
     """Determine which configured seats should be woken for this event."""
-    targets, _ = resolve_targets_detailed(event, config, catalog=catalog)
+    targets, _ = resolve_targets_detailed(event, config, catalog=catalog, routing_doc=routing_doc)
     return targets
 
 
@@ -1457,6 +1476,7 @@ def route_pending(
         failed_changed = False
         delivered_dirty = False
         catalog = _load_catalog_for_router(root)
+        routing_doc = _load_routing_for_router(root)
         if quarantined_state is not None and not dry_run:
             alert = {
                 "key": f"router-corrupt-failed-{quarantined_state.name}-{int(now)}",
@@ -1840,7 +1860,7 @@ def route_pending(
             mif_slot_open = bool(is_mif_deferred and seat_cfg and _in_flight_count(seat) < _seat_max_in_flight(seat_cfg))
             if _epoch(entry.get("next_retry_at")) > now and not mif_slot_open:
                 continue
-            if not seat_cfg or seat not in resolve_targets(ev, config, catalog=catalog):
+            if not seat_cfg or seat not in resolve_targets(ev, config, catalog=catalog, routing_doc=routing_doc):
                 if not dry_run:
                     if entry.get("alert_status") in (None, "rate_deferred"):
                         entry["alert_status"] = "suppressed" if _is_alert_suppressed(seat, seat_cfg, ev) else "pending"
@@ -1951,7 +1971,7 @@ def route_pending(
             except (TypeError, ValueError):
                 hop = 0
 
-            targets, diag_results = resolve_targets_detailed(ev, config, catalog=catalog)
+            targets, diag_results = resolve_targets_detailed(ev, config, catalog=catalog, routing_doc=routing_doc)
             results.extend(diag_results)
             for seat in targets:
                 dedupe_id = f"{key}::{seat}"

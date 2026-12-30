@@ -49,7 +49,10 @@ CREATE TABLE IF NOT EXISTS waiters (
     match_refs_json TEXT NOT NULL,
     expires_at REAL NOT NULL,
     claimed_event_key TEXT,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    min_event_ts REAL,
+    min_file TEXT,
+    min_line INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
 CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);
@@ -248,6 +251,16 @@ def _open_conn(db_path: Path, *, create: bool = True, allow_immutable: bool = Tr
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA_SQL)
+    existing_waiter_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(waiters)").fetchall()
+    }
+    for col_name, col_type in (
+        ("min_event_ts", "REAL"),
+        ("min_file", "TEXT"),
+        ("min_line", "INTEGER"),
+    ):
+        if col_name not in existing_waiter_cols:
+            conn.execute(f"ALTER TABLE waiters ADD COLUMN {col_name} {col_type}")
     try:
         db_path.chmod(0o600)
     except OSError:
@@ -554,20 +567,29 @@ class RouterStore:
         match_refs: dict[str, list[str]],
         expires_at: float,
         now_ts: float | None = None,
+        min_event_ts: float | None = None,
+        min_file: str | None = None,
+        min_line: int | None = None,
     ) -> None:
         now = time.time() if now_ts is None else float(now_ts)
+        # Default lower bound to floor(now) so RFC3339 timestamps truncated to whole
+        # seconds match events published right after registration, while rejecting older
+        # backlog/retry events.
+        eff_min_ts = float(int(now)) if min_event_ts is None else float(min_event_ts)
         conn = _open_conn(self.db_path, create=True)
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
                 conn.execute(
-                    "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, created_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?) "
+                    "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, "
+                    "claimed_event_key, created_at, min_event_ts, min_file, min_line) "
+                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?) "
                     "ON CONFLICT(waiter_id) DO UPDATE SET "
                     "seat=excluded.seat, pid=excluded.pid, topic=excluded.topic, "
                     "match_refs_json=excluded.match_refs_json, expires_at=excluded.expires_at, "
-                    "claimed_event_key=NULL",
+                    "claimed_event_key=NULL, min_event_ts=excluded.min_event_ts, "
+                    "min_file=excluded.min_file, min_line=excluded.min_line",
                     (
                         str(waiter_id),
                         str(seat),
@@ -576,6 +598,9 @@ class RouterStore:
                         json.dumps(match_refs or {}),
                         float(expires_at),
                         now,
+                        eff_min_ts,
+                        str(min_file) if min_file is not None else None,
+                        int(min_line) if min_line is not None else None,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -608,20 +633,42 @@ class RouterStore:
         waiter_id: str,
         event_key: str,
         *,
+        seat: str | None = None,
+        pid: int | None = None,
+        topic: str = "*",
+        match_refs: dict[str, list[str]] | None = None,
         now_ts: float | None = None,
         grace_seconds: float = 120.0,
     ) -> None:
-        if not self.db_path.is_file():
+        if not self.db_path.is_file() and seat is None:
             return
         now = time.time() if now_ts is None else float(now_ts)
+        exp = now + max(1.0, float(grace_seconds))
         conn = _open_conn(self.db_path, create=True)
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE waiters SET claimed_event_key = ?, expires_at = ? WHERE waiter_id = ?",
-                    (str(event_key), now + max(1.0, float(grace_seconds)), str(waiter_id)),
+                    (str(event_key), exp, str(waiter_id)),
                 )
+                if cur.rowcount == 0 and seat is not None:
+                    conn.execute(
+                        "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, "
+                        "claimed_event_key, created_at, min_event_ts, min_file, min_line) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                        (
+                            str(waiter_id),
+                            str(seat),
+                            int(pid if pid is not None else os.getpid()),
+                            str(topic or "*"),
+                            json.dumps(match_refs or {}),
+                            exp,
+                            str(event_key),
+                            now,
+                            float(int(now)),
+                        ),
+                    )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -650,23 +697,43 @@ class RouterStore:
                 return None
             if not read_only:
                 conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(waiters)").fetchall()}
+            has_bounds = {"min_event_ts", "min_file", "min_line"}.issubset(cols)
+            sel_cols = (
+                "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
+                "min_event_ts, min_file, min_line"
+                if has_bounds
+                else "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key"
+            )
             # First check claimed waiters for this exact event key (survives fast waiter exit).
             if event_key:
                 claimed_row = conn.execute(
-                    "SELECT waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key "
-                    "FROM waiters WHERE seat = ? AND claimed_event_key = ? AND expires_at > ? LIMIT 1",
+                    f"SELECT {sel_cols} FROM waiters "
+                    "WHERE seat = ? AND claimed_event_key = ? AND expires_at > ? LIMIT 1",
                     (str(seat), event_key, now),
                 ).fetchone()
                 if claimed_row is not None:
                     return dict(claimed_row)
             rows = conn.execute(
-                "SELECT waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key "
-                "FROM waiters WHERE seat = ? AND claimed_event_key IS NULL AND expires_at > ? "
+                f"SELECT {sel_cols} FROM waiters "
+                "WHERE seat = ? AND claimed_event_key IS NULL AND expires_at > ? "
                 "ORDER BY created_at DESC",
                 (str(seat), now),
             ).fetchall()
             dead_ids: list[str] = []
             matched: dict[str, Any] | None = None
+            ev_file = str(event.get("_source_file") or "")
+            ev_line = event.get("_source_line")
+            ev_ts_epoch: float | None = None
+            raw_ev_ts = event.get("ts")
+            if raw_ev_ts:
+                try:
+                    import chase
+                    parsed_dt = chase.parse_ts(raw_ev_ts)
+                    if parsed_dt is not None:
+                        ev_ts_epoch = parsed_dt.timestamp()
+                except Exception:
+                    ev_ts_epoch = None
             for row in rows:
                 pid = int(row["pid"])
                 if not _pid_alive(pid):
@@ -677,7 +744,19 @@ class RouterStore:
                 except json.JSONDecodeError:
                     dead_ids.append(str(row["waiter_id"]))
                     continue
-                if matched is None and event_matches_waiter(event, str(row["topic"]), match_refs):
+                if not event_matches_waiter(event, str(row["topic"]), match_refs):
+                    continue
+                if has_bounds:
+                    w_file = row["min_file"]
+                    w_line = row["min_line"]
+                    w_min_ts = row["min_event_ts"]
+                    if w_file and w_line is not None and ev_file and isinstance(ev_line, int):
+                        if (ev_file, ev_line) <= (str(w_file), int(w_line)):
+                            continue
+                    elif w_min_ts is not None:
+                        if ev_ts_epoch is None or ev_ts_epoch < float(w_min_ts):
+                            continue
+                if matched is None:
                     matched = dict(row)
             if dead_ids and not read_only:
                 conn.executemany("DELETE FROM waiters WHERE waiter_id = ?", [(wid,) for wid in dead_ids])

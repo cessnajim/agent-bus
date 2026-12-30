@@ -51,7 +51,10 @@ CREATE TABLE IF NOT EXISTS waiters (
     match_refs_json TEXT NOT NULL,
     expires_at REAL NOT NULL,
     claimed_event_key TEXT,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    min_event_ts REAL,
+    min_file TEXT,
+    min_line INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
 CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);

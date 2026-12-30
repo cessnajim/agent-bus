@@ -290,6 +290,83 @@ class TestEphemeralWait(unittest.TestCase):
         self.assertEqual(res.returncode, 124, res.stderr)
         self.assertEqual(_wait_rows(self.root), [])
 
+    def test_sigterm_exits_promptly_and_unregisters_waiter(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=sigterm-test",
+                "--timeout", "30",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while not _wait_rows(self.root) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(_wait_rows(self.root), "waiter lease did not register")
+            t0 = time.monotonic()
+            proc.terminate()
+            _out, _err = proc.communicate(timeout=3)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(proc.returncode, 124)
+            self.assertEqual(_wait_rows(self.root), [])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_timeout_final_scan_recovers_event_suppressed_before_exit(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        cfg = _base_router_config()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        orig_wait = bus_wait._InotifyWatcher.wait
+
+        def inject_then_return(self_w: Any, timeout_s: float) -> None:
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="k-race-timeout",
+                refs={"request_id": "race1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            res = bus_router.route_pending(self.root, cfg, dry_run=False, run_cmd=fake_run)
+            self.assertEqual([(r.seat, r.adapter, r.status) for r in res], [("Antigravity", "waiter", "handled_by_waiter")])
+            self.assertEqual(calls, [])
+            # Simulate immediate deadline expiry right after router suppressed.
+            raise bus_wait._WaitInterrupted(15)
+
+        with mock.patch.object(bus_wait._InotifyWatcher, "wait", inject_then_return):
+            ev = bus_wait.wait_for_event(
+                self.root,
+                seat="Antigravity",
+                topic_pattern="agent.assist",
+                match_refs={"request_id": ["race1"], "action": ["resolved"]},
+                timeout_s=5.0,
+                use_lease=True,
+            )
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev["idempotency_key"], "k-race-timeout")
+        # Restore check unused variable sanity
+        self.assertIsNotNone(orig_wait)
+
 
 class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
     def setUp(self) -> None:
@@ -449,6 +526,64 @@ class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
         self.assertEqual(len(_wait_rows(self.root)), 1)
         self.assertEqual(self.store.lookup_pane_affinity(["work_id:w1"], "Antigravity", now_ts=now), ("dev", "pane-7"))
 
+    def test_fresh_waiter_does_not_suppress_older_retry_backlog(self) -> None:
+        now = time.time()
+        old_ev = {
+            "topic": "agent.assist",
+            "ts": "2026-12-30T00:00:00-08:00",
+            "idempotency_key": "k-old-retry",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "r-old", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        self.store.save_state(
+            cursor={"file": "2026-12-30.jsonl", "line": 1},
+            delivered={"keys": {}, "recent_wakes": {}},
+            failed={
+                "entries": {
+                    "k-old-retry::Antigravity": {
+                        "event_key": "k-old-retry",
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "transient",
+                        "adapter_trace": [],
+                        "event": {"topic": "agent.assist", "actor": "Grok Bot", "idempotency_key": "k-old-retry", "ts": old_ev["ts"]},
+                        "delivery_event": old_ev,
+                        "status": "retrying",
+                        "first_failed_at": "2026-12-30T00:00:00+00:00",
+                        "updated_at": "2026-12-30T00:00:00+00:00",
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            },
+        )
+        # Fresh EOF waiter registered after the old event.
+        self.store.register_waiter(
+            waiter_id="w-fresh",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["r-old"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+            min_event_ts=float(int(now)),
+            min_file="2026-12-30.jsonl",
+            min_line=1,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, "ok"
+
+        results = bus_router.route_pending(self.root, self.cfg, dry_run=False, retry_only=True, run_cmd=fake_run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.seat, r.status) for r in results], [("Antigravity", "delivered")])
+
 
 class TestHerdrPaneAffinity(unittest.TestCase):
     def setUp(self) -> None:
@@ -538,7 +673,9 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
 
     def test_catalog_check_validates_routing_json(self) -> None:
         catalog = json.loads((ROOT / "catalog" / "topics.json").read_text())
+        # Pure findings(catalog) ignores filesystem; check_root validates routing.json.
         self.assertEqual(catalog_check.findings(catalog), [])
+        self.assertEqual(catalog_check.check_root(ROOT), [])
 
         import routing  # noqa: E402
         bad = {"version": 1, "triage_seat": "NoSuchSeat", "seats": {"Ghost": {"owns": "x"}}, "kind_routes": {"k": {"topic": "work.owed", "owner": "Phantom"}}}
@@ -546,6 +683,11 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
         self.assertTrue(any("NoSuchSeat" in e for e in errs), errs)
         self.assertTrue(any("Ghost" in e for e in errs), errs)
         self.assertTrue(any("Phantom" in e for e in errs), errs)
+
+        # Malformed routing.json yields a finding instead of crashing.
+        (self.root / "catalog" / "routing.json").write_text("{not valid json", encoding="utf-8")
+        malformed_findings = catalog_check.check_root(self.root)
+        self.assertTrue(any("invalid JSON" in f for f in malformed_findings), malformed_findings)
 
     def test_roster_and_route_cli(self) -> None:
         r_txt = _run_busctl(self.root, "roster")
@@ -677,6 +819,43 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
         targets_u, diags_u = bus_router.resolve_targets_detailed(ev_unknown, cfg, catalog=catalog)
         self.assertEqual(targets_u, [])
         self.assertEqual([d.status for d in diags_u], ["unroutable_owner"])
+
+        # Custom triage_seat in <root>/catalog/routing.json is respected by route_pending.
+        custom_routing = json.loads((self.root / "catalog" / "routing.json").read_text(encoding="utf-8"))
+        custom_routing["triage_seat"] = "Admin"
+        (self.root / "catalog" / "routing.json").write_text(json.dumps(custom_routing), encoding="utf-8")
+        cfg_admin = _base_router_config()
+        cfg_admin["seats"]["Admin"] = {
+            "adapter": "cli_oneshot",
+            "command": ["/bin/echo", "{prompt}"],
+            "timeout": 10,
+        }
+        publish.publish_event(
+            topic="work.owed",
+            actor="Claude Code",
+            key="w-custom-triage",
+            refs={"work_id": "w-custom-triage", "owner": "triage", "repo": "cessnajim/agent-bus", "done": "pr_merged"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        # Write a raw event with literal owner="triage" so router itself resolves triage_seat.
+        ev_file = self.root / "events" / "2026-12-30.jsonl"
+        with ev_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "topic": "work.owed",
+                "ts": "2026-12-30T15:00:00-08:00",
+                "idempotency_key": "w-raw-triage",
+                "actor": "Claude Code",
+                "refs": {"work_id": "w-raw-triage", "owner": "triage", "repo": "cessnajim/agent-bus", "done": "pr_merged"},
+                "state_delta": {},
+            }) + "\n")
+        res = bus_router.route_pending(
+            self.root,
+            cfg_admin,
+            dry_run=False,
+            run_cmd=lambda *a: (0, "ok"),
+        )
+        self.assertEqual([r.seat for r in res], ["Admin", "Admin"])
 
     def test_build_prompt_includes_funnel_footer(self) -> None:
         ev = {

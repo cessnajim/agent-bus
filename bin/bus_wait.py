@@ -41,6 +41,10 @@ EXIT_ERROR = 2
 EXIT_TIMEOUT = 124
 
 
+class _WaitInterrupted(BaseException):
+    """Raised from SIGINT/SIGTERM handler so PEP 475 does not restart select()."""
+
+
 def parse_topic_patterns(raw_topics: list[str] | None) -> str:
     if not raw_topics:
         return "*"
@@ -269,6 +273,18 @@ def _scan_for_match(
     return None, seen_after_key
 
 
+def _eof_position(events_dir: Path) -> tuple[str | None, int | None]:
+    files = _list_event_files(events_dir)
+    if not files:
+        return None, None
+    last = files[-1]
+    try:
+        line_count = sum(1 for _ in last.open("rb"))
+    except OSError:
+        return last.name, 0
+    return last.name, line_count
+
+
 def wait_for_event(
     root: Path,
     *,
@@ -286,6 +302,17 @@ def wait_for_event(
     now_ts = time.time()
     deadline_mono = time.monotonic() + max(0.0, float(timeout_s))
 
+    # Compute scan offsets before registering lease so the lease records the exact
+    # lower bound and cannot suppress backlog/retry events the waiter will never see.
+    offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
+    min_file: str | None = None
+    min_line: int | None = None
+    min_event_ts: float = float(int(now_ts))
+    if since_dt is not None:
+        min_event_ts = since_dt.timestamp()
+    elif not after_key:
+        min_file, min_line = _eof_position(events_dir)
+
     store: router_store.RouterStore | None = None
     waiter_id: str | None = None
     if use_lease:
@@ -299,14 +326,16 @@ def wait_for_event(
             match_refs=refs_filter,
             expires_at=now_ts + max(0.0, float(timeout_s)) + 15.0,
             now_ts=now_ts,
+            min_event_ts=min_event_ts,
+            min_file=min_file,
+            min_line=min_line,
         )
 
     matched: dict[str, Any] | None = None
-    stop_flag = {"stop": False}
     prev_handlers: dict[signal.Signals, Any] = {}
 
     def _on_sig(signum: int, _frame: Any) -> None:
-        stop_flag["stop"] = True
+        raise _WaitInterrupted(signum)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -316,10 +345,9 @@ def wait_for_event(
             pass
 
     watcher = _InotifyWatcher(events_dir)
+    unregistered = False
     try:
-        # Arm watcher and scan offsets AFTER registering lease so no reply slips through.
-        offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
-        while not stop_flag["stop"]:
+        while True:
             ev, seen_after_key = _scan_for_match(
                 events_dir,
                 offsets,
@@ -334,22 +362,69 @@ def wait_for_event(
                 if store is not None and waiter_id is not None:
                     ev_key = str(ev.get("idempotency_key") or "")
                     if ev_key:
-                        store.claim_waiter_match(waiter_id, ev_key, now_ts=time.time(), grace_seconds=120.0)
+                        store.claim_waiter_match(
+                            waiter_id,
+                            ev_key,
+                            seat=seat,
+                            pid=os.getpid(),
+                            topic=topic_pattern,
+                            match_refs=refs_filter,
+                            now_ts=time.time(),
+                            grace_seconds=120.0,
+                        )
                 return matched
             remaining = deadline_mono - time.monotonic()
             if remaining <= 0:
-                return None
+                break
             watcher.wait(remaining)
-        return None
+    except _WaitInterrupted:
+        pass
     finally:
+        # Ignore further signals briefly while unregistering and doing final catch-up scan.
+        for sig in list(prev_handlers):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
         watcher.close()
+        if matched is None and store is not None and waiter_id is not None:
+            store.unregister_waiter(waiter_id)
+            unregistered = True
+        if matched is None:
+            # Final catch-up scan AFTER unregistering so an event suppressed by the
+            # router just before exit cannot be lost.
+            ev, seen_after_key = _scan_for_match(
+                events_dir,
+                offsets,
+                topic_pattern=topic_pattern,
+                match_refs=refs_filter,
+                after_key=after_key,
+                seen_after_key=seen_after_key,
+                since_dt=since_dt,
+            )
+            if ev is not None:
+                matched = ev
+                if store is not None and waiter_id is not None:
+                    ev_key = str(ev.get("idempotency_key") or "")
+                    if ev_key:
+                        store.claim_waiter_match(
+                            waiter_id,
+                            ev_key,
+                            seat=seat,
+                            pid=os.getpid(),
+                            topic=topic_pattern,
+                            match_refs=refs_filter,
+                            now_ts=time.time(),
+                            grace_seconds=120.0,
+                        )
+        elif not unregistered and store is not None and waiter_id is not None:
+            pass
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
-        if store is not None and waiter_id is not None and matched is None:
-            store.unregister_waiter(waiter_id)
+    return matched
 
 
 def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
