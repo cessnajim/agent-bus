@@ -27,6 +27,7 @@ import inbox  # noqa: E402
 import router_store  # noqa: E402
 
 DAY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
+RECENT_FILES_WINDOW = 3
 
 # Linux inotify constants (sys/inotify.h)
 IN_MODIFY = 0x00000002
@@ -220,9 +221,14 @@ def _init_scan_state(
             offsets[f] = 0
         return offsets, True
 
-    # Default: start at EOF of complete lines only so an unfinished trailing line
-    # is scanned once its newline arrives (matching _eof_position and bus_router).
-    for f in files:
+    # Default: start at EOF of complete lines for recent files only; older files
+    # are sealed via stat() so startup stays O(1) as event history grows.
+    for f in files[:-RECENT_FILES_WINDOW]:
+        try:
+            offsets[f] = f.stat().st_size
+        except OSError:
+            offsets[f] = 0
+    for f in files[-RECENT_FILES_WINDOW:]:
         pos = 0
         try:
             raw_bytes = f.read_bytes()
@@ -292,10 +298,18 @@ def _scan_for_match(
     return None, seen_after_key
 
 
-def _eof_line_counts(events_dir: Path) -> dict[str, int]:
-    """Return {filename: count of complete newline-terminated lines} for every day file."""
-    counts: dict[str, int] = {}
-    for f in _list_event_files(events_dir):
+def _eof_line_counts(events_dir: Path, *, max_files: int = RECENT_FILES_WINDOW) -> dict[str, Any]:
+    """Return {filename: count of complete newline-terminated lines} for recent day files.
+
+    When older files exist beyond max_files, records '_sealed_before' so the router
+    treats those historical files as sealed without storing one entry per day forever.
+    """
+    files = _list_event_files(events_dir)
+    counts: dict[str, Any] = {}
+    recent = files[-max_files:] if max_files > 0 else files
+    if len(files) > len(recent) and recent:
+        counts["_sealed_before"] = recent[0].name
+    for f in recent:
         try:
             counts[f.name] = sum(1 for raw_line in f.open("rb") if raw_line.endswith(b"\n"))
         except OSError:
@@ -303,8 +317,29 @@ def _eof_line_counts(events_dir: Path) -> dict[str, int]:
     return counts
 
 
+def _offsets_to_min_lines(events_dir: Path, offsets: dict[Path, int]) -> dict[str, Any]:
+    """Convert recent file scan byte offsets into complete-line bounds for waiter leases."""
+    files = _list_event_files(events_dir)
+    recent = files[-RECENT_FILES_WINDOW:]
+    bounds: dict[str, Any] = {}
+    if len(files) > len(recent) and recent:
+        bounds["_sealed_before"] = recent[0].name
+    for f in recent:
+        end_pos = int(offsets.get(f, 0))
+        if end_pos <= 0:
+            bounds[f.name] = 0
+            continue
+        try:
+            with f.open("rb") as fh:
+                chunk = fh.read(end_pos)
+            bounds[f.name] = sum(1 for raw_line in chunk.splitlines(keepends=True) if raw_line.endswith(b"\n"))
+        except OSError:
+            bounds[f.name] = 0
+    return bounds
+
+
 def _eof_position(events_dir: Path) -> tuple[str | None, int | None]:
-    counts = _eof_line_counts(events_dir)
+    counts = {k: int(v) for k, v in _eof_line_counts(events_dir).items() if k != "_sealed_before"}
     if not counts:
         return None, None
     last_name = max(counts)
@@ -333,15 +368,24 @@ def wait_for_event(
     offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
     min_file: str | None = None
     min_line: int | None = None
-    min_lines: dict[str, int] | None = None
+    min_lines: dict[str, Any] | None = None
     min_event_ts: float = float(int(now_ts))
+    min_ts_exclusive = False
     if since_dt is not None:
         min_event_ts = since_dt.timestamp()
-    elif not after_key:
+        min_ts_exclusive = True
+    elif after_key:
+        min_lines = _offsets_to_min_lines(events_dir, offsets)
+        non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
+        if non_meta:
+            last_name = max(non_meta)
+            min_file, min_line = last_name, non_meta[last_name]
+    else:
         min_lines = _eof_line_counts(events_dir)
-        if min_lines:
-            last_name = max(min_lines)
-            min_file, min_line = last_name, min_lines[last_name]
+        non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
+        if non_meta:
+            last_name = max(non_meta)
+            min_file, min_line = last_name, non_meta[last_name]
 
     # Unfiltered waits (--topic * with no --ref) never register a lease so they
     # cannot silently swallow unrelated routed work for the seat.
@@ -366,6 +410,7 @@ def wait_for_event(
             min_file=min_file,
             min_line=min_line,
             min_lines=min_lines,
+            min_ts_exclusive=min_ts_exclusive,
         )
 
     matched: dict[str, Any] | None = None
@@ -440,15 +485,10 @@ def wait_for_event(
             except (OSError, ValueError):
                 pass
         watcher.close()
-        if matched is None and store is not None and waiter_id is not None:
-            try:
-                store.unregister_waiter(waiter_id)
-            except (sqlite3.Error, OSError):
-                pass
         if matched is None and not interrupted:
-            # Final catch-up scan ONLY on normal timeout (not SIGINT/SIGTERM) AFTER
-            # unregistering, so an event deferred to this waiter just before timeout
-            # is still returned while an explicitly killed waiter lets the router deliver.
+            # Final catch-up scan and claim WHILE the lease is still held (only on
+            # normal timeout, never on SIGINT/SIGTERM), so the router cannot dispatch
+            # the same event in a gap between unregister and final scan.
             ev, seen_after_key = _scan_for_match(
                 events_dir,
                 offsets,
@@ -474,8 +514,17 @@ def wait_for_event(
                                 grace_seconds=3600.0,
                             )
                         except (sqlite3.Error, OSError) as exc:
+                            try:
+                                store.unregister_waiter(waiter_id)
+                            except (sqlite3.Error, OSError):
+                                pass
                             raise WaitClaimError(f"failed to claim waiter match: {exc}") from exc
                 matched = ev
+        if matched is None and store is not None and waiter_id is not None:
+            try:
+                store.unregister_waiter(waiter_id)
+            except (sqlite3.Error, OSError):
+                pass
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)

@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS waiters (
     min_event_ts REAL,
     min_file TEXT,
     min_line INTEGER,
-    min_lines_json TEXT
+    min_lines_json TEXT,
+    min_ts_exclusive INTEGER DEFAULT 0,
+    pid_start_ticks INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
 CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);
@@ -111,7 +113,24 @@ def event_matches_waiter(
     return True
 
 
-def _pid_alive(pid: int) -> bool:
+def _pid_start_ticks(pid: int) -> int | None:
+    """Return kernel process start time (field 22 of /proc/<pid>/stat), or None."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            return None
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) > 19:
+            return int(fields[19])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _pid_alive(pid: int, expected_start_ticks: int | None = None) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
@@ -120,7 +139,7 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    # Reject zombie processes on Linux.
+    # Reject zombie processes and verify kernel start time when recorded (exact PID-reuse proof).
     stat_path = Path(f"/proc/{pid}/stat")
     try:
         stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
@@ -129,16 +148,23 @@ def _pid_alive(pid: int) -> bool:
             fields = stat_text[rparen + 2 :].split()
             if fields and fields[0] == "Z":
                 return False
+            if expected_start_ticks is not None and len(fields) > 19:
+                try:
+                    if int(fields[19]) != int(expected_start_ticks):
+                        return False
+                except ValueError:
+                    return False
     except OSError:
         pass
-    # Guard against PID reuse by verifying cmdline belongs to a bus waiter process.
-    cmdline_path = Path(f"/proc/{pid}/cmdline")
-    try:
-        raw_cmd = cmdline_path.read_text(encoding="utf-8", errors="replace").lower()
-        if raw_cmd and not any(tok in raw_cmd for tok in ("busctl", "bus_wait")):
-            return False
-    except OSError:
-        pass
+    if expected_start_ticks is None:
+        # Legacy row fallback: verify cmdline belongs to a bus waiter process.
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        try:
+            raw_cmd = cmdline_path.read_text(encoding="utf-8", errors="replace").lower()
+            if raw_cmd and not any(tok in raw_cmd for tok in ("busctl", "bus_wait")):
+                return False
+        except OSError:
+            pass
     return True
 
 
@@ -260,6 +286,8 @@ def _open_conn(db_path: Path, *, create: bool = True, allow_immutable: bool = Tr
         ("min_file", "TEXT"),
         ("min_line", "INTEGER"),
         ("min_lines_json", "TEXT"),
+        ("min_ts_exclusive", "INTEGER DEFAULT 0"),
+        ("pid_start_ticks", "INTEGER"),
     ):
         if col_name not in existing_waiter_cols:
             conn.execute(f"ALTER TABLE waiters ADD COLUMN {col_name} {col_type}")
@@ -572,7 +600,9 @@ class RouterStore:
         min_event_ts: float | None = None,
         min_file: str | None = None,
         min_line: int | None = None,
-        min_lines: dict[str, int] | None = None,
+        min_lines: dict[str, Any] | None = None,
+        min_ts_exclusive: bool = False,
+        pid_start_ticks: int | None = None,
     ) -> None:
         now = time.time() if now_ts is None else float(now_ts)
         # Default lower bound to floor(now) so RFC3339 timestamps truncated to whole
@@ -580,6 +610,7 @@ class RouterStore:
         # backlog/retry events.
         eff_min_ts = float(int(now)) if min_event_ts is None else float(min_event_ts)
         min_lines_json = json.dumps(min_lines) if min_lines is not None else None
+        eff_start_ticks = _pid_start_ticks(pid) if pid_start_ticks is None else int(pid_start_ticks)
         conn = _open_conn(self.db_path, create=True)
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -587,14 +618,17 @@ class RouterStore:
                 conn.execute("DELETE FROM waiters WHERE expires_at <= ?", (now,))
                 conn.execute(
                     "INSERT INTO waiters(waiter_id, seat, pid, topic, match_refs_json, expires_at, "
-                    "claimed_event_key, created_at, min_event_ts, min_file, min_line, min_lines_json) "
-                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?) "
+                    "claimed_event_key, created_at, min_event_ts, min_file, min_line, min_lines_json, "
+                    "min_ts_exclusive, pid_start_ticks) "
+                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(waiter_id) DO UPDATE SET "
                     "seat=excluded.seat, pid=excluded.pid, topic=excluded.topic, "
                     "match_refs_json=excluded.match_refs_json, expires_at=excluded.expires_at, "
                     "claimed_event_key=NULL, min_event_ts=excluded.min_event_ts, "
                     "min_file=excluded.min_file, min_line=excluded.min_line, "
-                    "min_lines_json=excluded.min_lines_json",
+                    "min_lines_json=excluded.min_lines_json, "
+                    "min_ts_exclusive=excluded.min_ts_exclusive, "
+                    "pid_start_ticks=excluded.pid_start_ticks",
                     (
                         str(waiter_id),
                         str(seat),
@@ -607,6 +641,8 @@ class RouterStore:
                         str(min_file) if min_file is not None else None,
                         int(min_line) if min_line is not None else None,
                         min_lines_json,
+                        1 if min_ts_exclusive else 0,
+                        eff_start_ticks,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -713,18 +749,21 @@ class RouterStore:
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(waiters)").fetchall()}
             has_bounds = {"min_event_ts", "min_file", "min_line"}.issubset(cols)
             has_min_lines = "min_lines_json" in cols
-            if has_bounds and has_min_lines:
-                sel_cols = (
-                    "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
-                    "min_event_ts, min_file, min_line, min_lines_json"
-                )
-            elif has_bounds:
-                sel_cols = (
-                    "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key, "
-                    "min_event_ts, min_file, min_line"
-                )
-            else:
-                sel_cols = "waiter_id, seat, pid, topic, match_refs_json, expires_at, claimed_event_key"
+            has_exclusive = "min_ts_exclusive" in cols
+            has_start_ticks = "pid_start_ticks" in cols
+            base_cols = [
+                "waiter_id", "seat", "pid", "topic", "match_refs_json",
+                "expires_at", "claimed_event_key",
+            ]
+            if has_bounds:
+                base_cols.extend(["min_event_ts", "min_file", "min_line"])
+            if has_min_lines:
+                base_cols.append("min_lines_json")
+            if has_exclusive:
+                base_cols.append("min_ts_exclusive")
+            if has_start_ticks:
+                base_cols.append("pid_start_ticks")
+            sel_cols = ", ".join(base_cols)
             # First check claimed waiters for this exact event key (survives fast waiter exit).
             if event_key:
                 claimed_row = conn.execute(
@@ -756,7 +795,12 @@ class RouterStore:
                     ev_ts_epoch = None
             for row in rows:
                 pid = int(row["pid"])
-                if not _pid_alive(pid):
+                row_start_ticks = row["pid_start_ticks"] if has_start_ticks else None
+                if row_start_ticks is not None:
+                    alive = _pid_alive(pid, expected_start_ticks=int(row_start_ticks))
+                else:
+                    alive = _pid_alive(pid)
+                if not alive:
                     dead_ids.append(str(row["waiter_id"]))
                     continue
                 try:
@@ -778,14 +822,22 @@ class RouterStore:
                     w_file = row["min_file"]
                     w_line = row["min_line"]
                     w_min_ts = row["min_event_ts"]
+                    w_excl = bool(row["min_ts_exclusive"]) if has_exclusive else False
                     if w_min_lines is not None and ev_file and isinstance(ev_line, int):
-                        if ev_file in w_min_lines and ev_line <= int(w_min_lines[ev_file]):
+                        sealed_before = w_min_lines.get("_sealed_before")
+                        if isinstance(sealed_before, str) and ev_file < sealed_before:
+                            continue
+                        if ev_file in w_min_lines and ev_file != "_sealed_before" and ev_line <= int(w_min_lines[ev_file]):
                             continue
                     elif w_file and w_line is not None and ev_file and isinstance(ev_line, int):
                         if (ev_file, ev_line) <= (str(w_file), int(w_line)):
                             continue
                     elif w_min_ts is not None:
-                        if ev_ts_epoch is None or ev_ts_epoch < float(w_min_ts):
+                        if ev_ts_epoch is None:
+                            continue
+                        if w_excl and ev_ts_epoch <= float(w_min_ts):
+                            continue
+                        if not w_excl and ev_ts_epoch < float(w_min_ts):
                             continue
                 if matched is None:
                     matched = dict(row)

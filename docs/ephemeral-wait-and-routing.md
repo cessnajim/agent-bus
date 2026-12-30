@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS waiters (
     min_event_ts REAL,
     min_file TEXT,
     min_line INTEGER,
-    min_lines_json TEXT
+    min_lines_json TEXT,
+    min_ts_exclusive INTEGER DEFAULT 0,
+    pid_start_ticks INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_waiters_seat_topic ON waiters(seat, topic);
 CREATE INDEX IF NOT EXISTS idx_waiters_expires ON waiters(expires_at);
@@ -74,7 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_pane_affinity_expires ON pane_affinity(expires_at
 
 - Unless `--no-lease` is passed (and at least one narrow filter is provided: a `--ref` filter or a non-`*` `--topic`), `busctl.py wait` captures initial scan offsets and per-file line counts (`min_lines_json`, complete `\n`-terminated lines only) and registers its lease **before** the first scan loop iteration runs, so the lease has exact lower bounds across all day files (cannot suppress backlog/retry events, and handles midnight rollover/backdated writes) and no reply can slip between scan and wait. Unfiltered waits (`--topic *` with no `--ref`) observe read-only without registering a lease so they cannot swallow unrelated routed work for the seat.
 - On match, `busctl.py wait` calls `claim_waiter_match(waiter_id, event_key, grace_seconds=3600.0)` before exiting `0`.
-- On timeout, `busctl.py wait` unregisters its unclaimed row first and runs one final catch-up scan so an event deferred just before timeout is still returned.
+- On timeout, `busctl.py wait` runs one final catch-up scan and claims while the lease is still held, then unregisters only if nothing matched (so the router cannot dispatch the same event in a gap between unregister and final scan).
 - On `SIGINT`/`SIGTERM`, `busctl.py wait` raises immediately out of `select()` (PEP 475 safe), unregisters its unclaimed row, and exits `124` without claiming, so the router dispatches normally to the seat.
 - `RouterStore.find_matching_waiter(seat, event, now_ts=None)`:
   - If `router.db` does not exist yet, returns `None` without creating the file.

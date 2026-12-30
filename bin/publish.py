@@ -152,18 +152,22 @@ def publish_event(
         target_ref = "owner" if topic == "work.owed" else "helper"
         if target_ref in refs_clean:
             import inbox
-            import routing
             raw_target = str(refs_clean[target_ref]).strip()
-            routing_doc = routing.load_routing(bus_dir)
             low_target = raw_target.lower()
-            if low_target == "auto":
-                if topic == "work.owed":
+            if low_target in ("auto", "triage"):
+                import routing
+                try:
+                    routing_doc = routing.load_routing(bus_dir)
+                except (OSError, json.JSONDecodeError, ValueError) as exc:
+                    raise PublishError(
+                        f"cannot resolve {target_ref}={raw_target!r}: invalid catalog/routing.json ({exc})",
+                        exit_code=2,
+                    ) from exc
+                if low_target == "auto" and topic == "work.owed":
                     resolved_target, _ = routing.resolve_repo_owner(str(refs_clean.get("repo") or ""), routing_doc)
                 else:
                     resolved_target = routing.triage_seat(routing_doc)
                 refs_clean[target_ref] = resolved_target
-            elif low_target == "triage":
-                refs_clean[target_ref] = routing.triage_seat(routing_doc)
             else:
                 known_raw = inbox.known_actor_names(catalog)
                 known_canon = {inbox.canonical_actor(n, catalog) for n in known_raw}

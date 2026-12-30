@@ -520,6 +520,65 @@ class TestEphemeralWait(unittest.TestCase):
         assert ev is not None
         self.assertEqual(ev["idempotency_key"], "k-race-timeout")
 
+    def test_timeout_final_scan_claims_before_unregister_no_duplicate(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        cfg = _base_router_config()
+        calls: list[list[str]] = []
+        orig_unregister = router_store.RouterStore.unregister_waiter
+
+        def unregister_then_route(self_s: router_store.RouterStore, waiter_id: str) -> None:
+            orig_unregister(self_s, waiter_id)
+            bus_router.route_pending(
+                self.root,
+                cfg,
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+
+        def publish_and_expire(self_w: Any, timeout_s: float) -> None:
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="k-final-no-dup",
+                refs={"request_id": "fnd1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            clock["now"] += 10.0
+
+        clock = {"now": 100.0}
+        with (
+            mock.patch.object(router_store, "_pid_alive", return_value=True),
+            mock.patch.object(router_store.RouterStore, "unregister_waiter", unregister_then_route),
+            mock.patch.object(bus_wait._InotifyWatcher, "wait", publish_and_expire),
+            mock.patch.object(bus_wait.time, "monotonic", side_effect=lambda: clock["now"]),
+        ):
+            ev = bus_wait.wait_for_event(
+                self.root,
+                seat="Antigravity",
+                topic_pattern="agent.assist",
+                match_refs={"request_id": ["fnd1"], "action": ["resolved"]},
+                timeout_s=5.0,
+                use_lease=True,
+            )
+        self.assertIsNotNone(ev)
+        self.assertEqual(calls, [])
+
+    def test_eof_line_counts_bounded_to_recent_window(self) -> None:
+        import bus_wait
+
+        ev_dir = self.root / "events"
+        for day in ("2026-12-26", "2026-12-27", "2026-12-28", "2026-12-29", "2026-12-30"):
+            (ev_dir / f"{day}.jsonl").write_text('{"a":1}\n', encoding="utf-8")
+        counts = bus_wait._eof_line_counts(ev_dir)
+        self.assertEqual(counts["_sealed_before"], "2026-12-28.jsonl")
+        self.assertEqual(
+            sorted(k for k in counts if k != "_sealed_before"),
+            ["2026-12-28.jsonl", "2026-12-29.jsonl", "2026-12-30.jsonl"],
+        )
+
     def test_sigterm_does_not_claim_and_router_dispatches(self) -> None:
         import bus_wait
         from unittest import mock
@@ -994,6 +1053,52 @@ class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
         self.assertEqual(calls, [])
         roll_res = [r for r in res if r.event_key == "k-rollover-match"]
         self.assertEqual([(r.event_key, r.status) for r in roll_res], [("k-rollover-match", "waiter_deferred")])
+
+    def test_since_strict_boundary_does_not_defer_equal_ts(self) -> None:
+        from unittest import mock
+
+        ts_exact = "2026-12-30T15:00:00-08:00"
+        dt_exact = publish.chase.parse_ts(ts_exact)
+        assert dt_exact is not None
+        now = time.time()
+        ev_eq = {
+            "topic": "agent.assist",
+            "ts": ts_exact,
+            "idempotency_key": "k-since-eq",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "seq1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        (self.root / "events" / "2026-12-30.jsonl").write_text(json.dumps(ev_eq) + "\n", encoding="utf-8")
+        self.store.register_waiter(
+            waiter_id="w-since-eq",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["seq1"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+            min_event_ts=dt_exact.timestamp(),
+            min_ts_exclusive=True,
+        )
+        calls: list[list[str]] = []
+        with mock.patch.object(router_store, "_pid_alive", return_value=True):
+            res = bus_router.route_pending(
+                self.root,
+                self.cfg,
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.event_key, r.status) for r in res], [("k-since-eq", "delivered")])
+
+    def test_pid_alive_rejects_mismatched_start_ticks(self) -> None:
+        pid = os.getpid()
+        ticks = router_store._pid_start_ticks(pid)
+        self.assertIsNotNone(ticks)
+        assert ticks is not None
+        self.assertTrue(router_store._pid_alive(pid, expected_start_ticks=ticks))
+        self.assertFalse(router_store._pid_alive(pid, expected_start_ticks=ticks + 999))
 
     def test_non_matching_ref_does_not_suppress_router(self) -> None:
         now = time.time()
@@ -1496,6 +1601,33 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
                 )
                 self.assertEqual(p_ext.returncode, 0, p_ext.stderr)
                 self.assertEqual(json.loads(p_ext.stdout)["event"]["refs"]["owner"], expected_canon)
+
+        # Corrupt routing.json must not break explicit-seat publishes and must fail cleanly for auto.
+        (self.root / "catalog" / "routing.json").write_text("{corrupt", encoding="utf-8")
+        p_explicit = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "Grok Bot",
+            "--key", "w-corrupt-explicit",
+            "--ref", "work_id=w-corrupt-explicit",
+            "--ref", "owner=Antigravity",
+            "--ref", "repo=cessnajim/agent-bus",
+            "--ref", "done=pr_merged",
+        )
+        self.assertEqual(p_explicit.returncode, 0, p_explicit.stderr)
+        p_auto_corrupt = _run_publish(
+            self.root,
+            "--topic", "work.owed",
+            "--actor", "Grok Bot",
+            "--key", "w-corrupt-auto",
+            "--ref", "work_id=w-corrupt-auto",
+            "--ref", "owner=auto",
+            "--ref", "repo=cessnajim/agent-bus",
+            "--ref", "done=pr_merged",
+        )
+        self.assertEqual(p_auto_corrupt.returncode, 2)
+        self.assertNotIn("Traceback", p_auto_corrupt.stderr)
+        self.assertIn("routing.json", p_auto_corrupt.stderr)
 
     def test_router_resolves_triage_and_preserves_unroutable_owner(self) -> None:
         cfg = _base_router_config()
