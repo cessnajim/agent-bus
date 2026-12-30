@@ -228,6 +228,109 @@ class TestEphemeralWait(unittest.TestCase):
         ev = json.loads(res.stdout)
         self.assertEqual(ev["idempotency_key"], "k-reply")
 
+    def test_after_key_in_newer_file_ignores_older_file_matches(self) -> None:
+        yesterday = self.root / "events" / "2026-12-29.jsonl"
+        today = self.root / "events" / "2026-12-30.jsonl"
+        yesterday.write_text(
+            json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-29T23:55:00-08:00",
+                "idempotency_key": "k-stale-yesterday",
+                "actor": "Grok Bot",
+                "refs": {"request_id": "req-reuse", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                "state_delta": {},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        today.write_text(
+            json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-30T10:00:00-08:00",
+                "idempotency_key": "k-req-today",
+                "actor": "Antigravity",
+                "refs": {"request_id": "req-reuse", "requester": "Antigravity", "helper": "Grok Bot", "action": "requested", "service": "gh"},
+                "state_delta": {},
+            }) + "\n"
+            + json.dumps({
+                "topic": "agent.assist",
+                "ts": "2026-12-30T10:01:00-08:00",
+                "idempotency_key": "k-reply-today",
+                "actor": "Grok Bot",
+                "refs": {"request_id": "req-reuse", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                "state_delta": {},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        res = _run_busctl(
+            self.root,
+            "wait",
+            "--actor", "antigravity",
+            "--topic", "agent.assist",
+            "--ref", "request_id=req-reuse",
+            "--ref", "action=resolved",
+            "--after-key", "k-req-today",
+            "--timeout", "5",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["idempotency_key"], "k-reply-today")
+
+    def test_signal_during_claim_returns_none_and_unregisters(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-claim-sig",
+            refs={"request_id": "cs1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        with mock.patch.object(
+            router_store.RouterStore,
+            "claim_waiter_match",
+            side_effect=bus_wait._WaitInterrupted(15),
+        ):
+            ev = bus_wait.wait_for_event(
+                self.root,
+                seat="Antigravity",
+                topic_pattern="agent.assist",
+                match_refs={"request_id": ["cs1"], "action": ["resolved"]},
+                after_key=None,
+                since_dt=publish.chase.parse_ts("2026-01-01T00:00:00+00:00"),
+                timeout_s=5.0,
+                use_lease=True,
+            )
+        self.assertIsNone(ev)
+        self.assertEqual(_wait_rows(self.root), [])
+
+    def test_unfiltered_wait_skips_lease_registration(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--timeout", "5",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            time.sleep(0.35)
+            self.assertIsNone(proc.poll(), "unfiltered wait exited early")
+            self.assertEqual(_wait_rows(self.root), [])
+            proc.terminate()
+            proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 124)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
     def test_partial_jsonl_line_waits_for_newline(self) -> None:
         ev_file = self.root / "events" / "2026-12-30.jsonl"
         full_ev = {
@@ -819,6 +922,71 @@ class TestWaiterLeaseAndRouterSuppression(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual([(r.seat, r.status) for r in results], [("Antigravity", "delivered")])
 
+    def test_retry_preserves_source_line_bounds_for_same_second_waiter(self) -> None:
+        from unittest import mock
+
+        now = time.time()
+        same_sec_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(int(now)))
+        ev_same = {
+            "topic": "agent.assist",
+            "ts": same_sec_iso,
+            "idempotency_key": "k-same-sec-retry",
+            "actor": "Grok Bot",
+            "refs": {"request_id": "rss", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "aws"},
+            "state_delta": {},
+        }
+        self.store.save_state(
+            cursor={"file": "2026-12-30.jsonl", "line": 1},
+            delivered={"keys": {}, "recent_wakes": {}},
+            failed={
+                "entries": {
+                    "k-same-sec-retry::Antigravity": {
+                        "event_key": "k-same-sec-retry",
+                        "seat": "Antigravity",
+                        "attempts": 1,
+                        "max_attempts": 4,
+                        "next_retry_at": "2020-01-01T00:00:00+00:00",
+                        "last_error": "transient",
+                        "adapter_trace": [],
+                        "event": {"topic": "agent.assist", "actor": "Grok Bot", "idempotency_key": "k-same-sec-retry", "ts": same_sec_iso},
+                        "delivery_event": ev_same,
+                        "source_file": "2026-12-30.jsonl",
+                        "source_line": 1,
+                        "status": "retrying",
+                        "first_failed_at": same_sec_iso,
+                        "updated_at": same_sec_iso,
+                        "alert_status": "sent",
+                    }
+                },
+                "alerted": [],
+                "evicted": 0,
+            },
+        )
+        # EOF waiter started right after line 1 in the exact same second.
+        self.store.register_waiter(
+            waiter_id="w-same-sec",
+            seat="Antigravity",
+            pid=os.getpid(),
+            topic="agent.assist",
+            match_refs={"request_id": ["rss"], "action": ["resolved"]},
+            expires_at=now + 60,
+            now_ts=now,
+            min_event_ts=float(int(now)),
+            min_file="2026-12-30.jsonl",
+            min_line=1,
+        )
+        calls: list[list[str]] = []
+        with mock.patch.object(router_store, "_pid_alive", return_value=True):
+            res = bus_router.route_pending(
+                self.root,
+                self.cfg,
+                dry_run=False,
+                retry_only=True,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.seat, r.status) for r in res], [("Antigravity", "delivered")])
+
 
 class TestHerdrPaneAffinity(unittest.TestCase):
     def setUp(self) -> None:
@@ -956,6 +1124,27 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
         bad = _run_busctl(self.root, "route", "--kind", "nonexistent_kind")
         self.assertEqual(bad.returncode, 2)
         self.assertIn("account", bad.stderr)
+
+    def test_route_templates_shell_quote_repo_and_actor(self) -> None:
+        import shlex
+
+        crafted_repo = "foo/bar; echo pwned"
+        crafted_actor = "a b; id"
+        res = _run_busctl(
+            self.root,
+            "route",
+            "--kind", "code",
+            "--repo", crafted_repo,
+            "--actor", crafted_actor,
+            "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        doc = json.loads(res.stdout)
+        pub_tokens = shlex.split(doc["publish_template"])
+        self.assertIn(f"repo={crafted_repo}", pub_tokens)
+        self.assertIn(crafted_actor, pub_tokens)
+        wait_tokens = shlex.split(doc["wait_template"])
+        self.assertIn(crafted_actor, wait_tokens)
 
     def test_publish_auto_triage_and_strict_validation(self) -> None:
         p_auto = _run_publish(

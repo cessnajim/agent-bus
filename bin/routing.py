@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -133,11 +134,14 @@ def resolve_route(
 
     push_seats = _read_push_seats(router_config_path)
     push_enabled = (owner in push_seats) if push_seats is not None else None
-    actor_val = str(actor or "<actor>").strip() or "<actor>"
-    repo_val = str(repo or "<owner/name>").strip() or "<owner/name>"
+    actor_raw = str(actor or "").strip()
+    repo_raw = str(repo or "").strip()
+    actor_tok = shlex.quote(actor_raw) if actor_raw else "<actor>"
+    repo_tok = shlex.quote(repo_raw) if repo_raw else "<owner/name>"
+    owner_tok = shlex.quote(owner)
     topic = str(spec.get("topic") or "work.owed")
     tmpl = str(spec.get("template") or "")
-    publish_template = tmpl.format(actor=actor_val, owner=owner, repo=repo_val) if tmpl else ""
+    publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok) if tmpl else ""
 
     wait_topic = str(spec.get("wait_topic") or "").strip()
     wait_refs = spec.get("wait_refs") or {}
@@ -147,7 +151,7 @@ def resolve_route(
         wait_template = " ".join(
             [
                 "~/Projects/agent-bus/bin/busctl.py wait",
-                f"--actor {actor_val}",
+                f"--actor {actor_tok}",
                 f"--topic {wait_topic}",
                 *ref_parts,
                 "--timeout 900",

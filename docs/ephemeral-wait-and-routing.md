@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS pane_affinity (
 CREATE INDEX IF NOT EXISTS idx_pane_affinity_expires ON pane_affinity(expires_at);
 ```
 
-- Unless `--no-lease` is passed, `busctl.py wait` captures initial scan offsets and `(min_file, min_line)` (complete `\n`-terminated lines only) and registers its lease **before** the first scan loop iteration runs, so the lease has exact lower bounds (cannot suppress backlog/retry events) and no reply can slip between scan and wait.
+- Unless `--no-lease` is passed (and at least one narrow filter is provided: a `--ref` filter or a non-`*` `--topic`), `busctl.py wait` captures initial scan offsets and `(min_file, min_line)` (complete `\n`-terminated lines only) and registers its lease **before** the first scan loop iteration runs, so the lease has exact lower bounds (cannot suppress backlog/retry events) and no reply can slip between scan and wait. Unfiltered waits (`--topic *` with no `--ref`) observe read-only without registering a lease so they cannot swallow unrelated routed work for the seat.
 - On match, `busctl.py wait` calls `claim_waiter_match(waiter_id, event_key, grace_seconds=3600.0)` before exiting `0`.
 - On timeout, `busctl.py wait` unregisters its unclaimed row first and runs one final catch-up scan so an event deferred just before timeout is still returned.
 - On `SIGINT`/`SIGTERM`, `busctl.py wait` raises immediately out of `select()` (PEP 475 safe), unregisters its unclaimed row, and exits `124` without claiming, so the router dispatches normally to the seat.

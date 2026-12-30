@@ -118,7 +118,7 @@
         "request_id": "<request_id>",
         "action": "resolved,blocked_on_jim"
       },
-      "template": "~/Projects/agent-bus/bin/publish.py --topic agent.assist --actor {actor} --key agent-assist-<slug>-req --ref request_id=<slug> --ref requester='{actor}' --ref helper='Grok Bot' --ref action=requested --ref service=<service> --note '<non-secret request>'"
+      "template": "~/Projects/agent-bus/bin/publish.py --topic agent.assist --actor {actor} --key agent-assist-<slug>-req --ref request_id=<slug> --ref requester={actor} --ref helper='Grok Bot' --ref action=requested --ref service=<service> --note '<non-secret request>'"
     },
     "pcc_bug": {
       "topic": "pcc.bug_reported",
@@ -159,7 +159,7 @@
       "wait_refs": {
         "work_id": "<work_id>"
       },
-      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='{owner}' --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<what is wanted and what to leave alone>'"
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner={owner} --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<what is wanted and what to leave alone>'"
     },
     "deploy": {
       "topic": "work.owed",
@@ -169,7 +169,7 @@
       "wait_refs": {
         "work_id": "<work_id>"
       },
-      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner='{owner}' --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<deploy scope and verification checks>'"
+      "template": "~/Projects/agent-bus/bin/publish.py --topic work.owed --actor {actor} --key <work_id> --ref work_id=<work_id> --ref owner={owner} --ref repo={repo} --ref done=pr_merged --ref pr=<PR URL> --note '<deploy scope and verification checks>'"
     },
     "triage": {
       "topic": "work.owed",

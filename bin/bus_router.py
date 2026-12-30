@@ -1625,6 +1625,8 @@ def route_pending(
             else:
                 next_alert = "suppressed" if suppressed else "pending"
             delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
+            src_file = ev.get("_source_file") or (previous.get("source_file") if previous else None)
+            src_line = ev.get("_source_line") if isinstance(ev.get("_source_line"), int) else (previous.get("source_line") if previous else None)
             entries[fid] = {
                 "event_key": key,
                 "seat": seat,
@@ -1635,6 +1637,8 @@ def route_pending(
                 "adapter_trace": res.adapter_trace,
                 "event": summary,
                 "delivery_event": clean,
+                "source_file": str(src_file) if src_file else None,
+                "source_line": int(src_line) if isinstance(src_line, int) else None,
                 "status": "dead_letter" if dead else "retrying",
                 "first_failed_at": previous.get("first_failed_at") if previous else _iso(now),
                 "updated_at": _iso(now),
@@ -1846,6 +1850,10 @@ def route_pending(
             if entry.get("status") != "retrying":
                 continue
             ev = dict(entry.get("delivery_event") or {})
+            if entry.get("source_file") and not ev.get("_source_file"):
+                ev["_source_file"] = entry["source_file"]
+            if isinstance(entry.get("source_line"), int) and not isinstance(ev.get("_source_line"), int):
+                ev["_source_line"] = entry["source_line"]
             wid = (ev.get("refs") or {}).get("work_id")
             done = ev.get("topic") == "work.owed" and wid and str(wid) in completed
             if fid in delivered_keys or done:
@@ -2055,6 +2063,8 @@ def route_pending(
                                 "note": _redact(clean.get("note", ""), config)[:400],
                             },
                             "delivery_event": clean,
+                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
+                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
                             "status": "retrying",
                             "first_failed_at": _iso(now),
                             "updated_at": _iso(now),
@@ -2094,6 +2104,8 @@ def route_pending(
                                 "note": _redact(clean.get("note", ""), config)[:400],
                             },
                             "delivery_event": clean,
+                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
+                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
                             "status": "retrying",
                             "first_failed_at": _iso(now),
                             "updated_at": _iso(now),
@@ -2148,6 +2160,8 @@ def route_pending(
                                 "note": _redact(clean.get("note", ""), config)[:400],
                             },
                             "delivery_event": clean,
+                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
+                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
                             "status": "retrying",
                             "first_failed_at": _iso(now),
                             "updated_at": _iso(now),

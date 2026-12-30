@@ -604,7 +604,7 @@ class RouterStore:
                     ),
                 )
                 conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         finally:
@@ -622,7 +622,7 @@ class RouterStore:
                     (str(waiter_id),),
                 )
                 conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         finally:
@@ -670,7 +670,7 @@ class RouterStore:
                         ),
                     )
                 conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         finally:
@@ -791,7 +791,7 @@ class RouterStore:
                     (str(corr_key), str(seat), str(herdr_session), str(pane_id), now, now + float(ttl_seconds)),
                 )
                 conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         finally:

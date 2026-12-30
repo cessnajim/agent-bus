@@ -174,7 +174,7 @@ def _init_scan_state(
                 offsets[f] = 0
         recent = files[-2:]
         found = False
-        for f in recent:
+        for i, f in enumerate(recent):
             if found:
                 offsets[f] = 0
                 continue
@@ -195,12 +195,19 @@ def _init_scan_state(
                     except json.JSONDecodeError:
                         ev = None
                     if isinstance(ev, dict) and ev.get("idempotency_key") == after_key:
+                        # Mark every earlier file in recent as EOF so post-key scans
+                        # never return stale matches from before after_key.
+                        for prev_f in recent[:i]:
+                            try:
+                                offsets[prev_f] = prev_f.stat().st_size
+                            except OSError:
+                                offsets[prev_f] = 0
                         offsets[f] = next_pos
                         found = True
                         break
                 pos = next_pos
             if not found:
-                offsets[f] = 0
+                offsets[f] = pos
         return offsets, found
 
     if since_dt is not None:
@@ -320,9 +327,15 @@ def wait_for_event(
     elif not after_key:
         min_file, min_line = _eof_position(events_dir)
 
+    # Unfiltered waits (--topic * with no --ref) never register a lease so they
+    # cannot silently swallow unrelated routed work for the seat.
+    topic_tokens = [p.strip() for p in topic_pattern.split(",") if p.strip()]
+    has_narrow_filter = bool(refs_filter) or bool(topic_tokens and not any(p == "*" for p in topic_tokens))
+    effective_use_lease = bool(use_lease and has_narrow_filter)
+
     store: router_store.RouterStore | None = None
     waiter_id: str | None = None
-    if use_lease:
+    if effective_use_lease:
         store = router_store.RouterStore(root / "state" / "router")
         waiter_id = f"w-{os.getpid()}-{secrets.token_hex(6)}"
         store.register_waiter(
@@ -365,20 +378,32 @@ def wait_for_event(
                 since_dt=since_dt,
             )
             if ev is not None:
-                matched = ev
                 if store is not None and waiter_id is not None:
                     ev_key = str(ev.get("idempotency_key") or "")
                     if ev_key:
-                        store.claim_waiter_match(
-                            waiter_id,
-                            ev_key,
-                            seat=seat,
-                            pid=os.getpid(),
-                            topic=topic_pattern,
-                            match_refs=refs_filter,
-                            now_ts=time.time(),
-                            grace_seconds=3600.0,
-                        )
+                        # Mask termination signals before claiming so a signal cannot
+                        # interrupt the SQLite claim and leave an unclaimed row behind.
+                        for sig in list(prev_handlers):
+                            try:
+                                signal.signal(sig, signal.SIG_IGN)
+                            except (OSError, ValueError):
+                                pass
+                        try:
+                            store.claim_waiter_match(
+                                waiter_id,
+                                ev_key,
+                                seat=seat,
+                                pid=os.getpid(),
+                                topic=topic_pattern,
+                                match_refs=refs_filter,
+                                now_ts=time.time(),
+                                grace_seconds=3600.0,
+                            )
+                        except _WaitInterrupted:
+                            matched = None
+                            interrupted = True
+                            break
+                matched = ev
                 return matched
             remaining = deadline_mono - time.monotonic()
             if remaining <= 0:
