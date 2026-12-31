@@ -104,73 +104,18 @@ def valid_kinds(routing: dict[str, Any]) -> list[str]:
     return sorted(str(k) for k in kinds)
 
 
-def _scan_shell_tokens(cmd: str) -> list[tuple[str, int]]:
-    """Return (unquoted_token, start_index) pairs using POSIX-like quote rules."""
-    tokens: list[tuple[str, int]] = []
-    n = len(cmd)
-    i = 0
-    while i < n:
-        while i < n and cmd[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        start = i
-        chars: list[str] = []
-        quote: str | None = None
-        while i < n:
-            ch = cmd[i]
-            if quote is not None:
-                if ch == quote:
-                    quote = None
-                elif quote == '"' and ch == "\\" and i + 1 < n:
-                    i += 1
-                    chars.append(cmd[i])
-                else:
-                    chars.append(ch)
-                i += 1
-            elif ch in ("'", '"'):
-                quote = ch
-                i += 1
-            elif ch == "\\" and i + 1 < n:
-                i += 1
-                chars.append(cmd[i])
-                i += 1
-            elif ch.isspace():
-                break
-            else:
-                chars.append(ch)
-                i += 1
-        tokens.append(("".join(chars), start))
-    return tokens
-
-
-def _inject_repo_ref(publish_template: str, repo_tok: str) -> str:
-    """Insert --ref repo=<repo_tok> before the real --note/--note= flag unless repo= is already present."""
-    tokens = _scan_shell_tokens(publish_template)
-    i = 0
-    note_pos: int | None = None
-    while i < len(tokens):
-        tok, start = tokens[i]
-        if tok == "--ref" and i + 1 < len(tokens):
-            if tokens[i + 1][0].startswith("repo="):
-                return publish_template
-            i += 2
-            continue
+def _append_repo_ref(publish_template: str, repo_tok: str) -> str:
+    """Append --ref repo=<repo_tok> unless repo= is already present."""
+    try:
+        tokens = shlex.split(publish_template)
+    except ValueError:
+        tokens = publish_template.split()
+    for i, tok in enumerate(tokens):
+        if tok == "--ref" and i + 1 < len(tokens) and tokens[i + 1].startswith("repo="):
+            return publish_template
         if tok.startswith("--ref=repo="):
             return publish_template
-        if tok in ("--topic", "--actor", "--key", "--note") and i + 1 < len(tokens):
-            if tok == "--note" and note_pos is None:
-                note_pos = start
-            i += 2
-            continue
-        if tok.startswith("--note=") and note_pos is None:
-            note_pos = start
-        i += 1
-
-    repo_flag = f"--ref repo={repo_tok}"
-    if note_pos is not None:
-        return f"{publish_template[:note_pos]}{repo_flag} {publish_template[note_pos:]}"
-    return f"{publish_template} {repo_flag}"
+    return f"{publish_template} --ref repo={repo_tok}"
 
 
 def resolve_route(
@@ -213,7 +158,7 @@ def resolve_route(
     if tmpl:
         publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok)
         if "{repo}" not in tmpl and repo_raw:
-            publish_template = _inject_repo_ref(publish_template, repo_tok)
+            publish_template = _append_repo_ref(publish_template, repo_tok)
     else:
         publish_template = ""
 

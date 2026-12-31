@@ -986,9 +986,8 @@ def _deliver_one(
         if not isinstance(argv, list) or not argv:
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail="missing command list")
         cmd = [_format_arg(str(a), ctx) for a in argv]
-        repo_roots = config.get("repo_roots") or {}
         inferred_repo = _infer_event_repo(event, config=config)
-        cwd = repo_roots.get(inferred_repo) or seat_cfg.get("cwd")
+        cwd = _lookup_repo_root(config, inferred_repo) or seat_cfg.get("cwd")
         if cwd:
             cwd = str(Path(str(cwd)).expanduser())
         stdin_text = json.dumps({k: v for k, v in event.items() if not k.startswith("_")}) if seat_cfg.get("stdin_json") else None
@@ -1093,88 +1092,74 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
 
 
 _GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|$)")
-_DEFAULT_LANE_REPOS: dict[str, str] = {
-    "nil": "cessnajim/northidaholabs",
-    "north_idaho_labs": "cessnajim/northidaholabs",
-    "nil_site": "cessnajim/northidaholabs",
-    "latah": "cessnajim/latah-dispatch",
-    "latah_dispatch": "cessnajim/latah-dispatch",
-    "news_latah": "cessnajim/latah-dispatch",
-    "naturenet_site": "cessnajim/naturenet-site",
-    "weather_brief": "cessnajim/weather-brief",
-    "rnn": "cessnajim/weather-brief",
-    "pcc": "northidaholabs/pointcloudcraft",
-    "corridor": "northidaholabs/pointcloudcraft",
-    "pointcloudcraft": "northidaholabs/pointcloudcraft",
-}
-_DEFAULT_SITE_REPOS: dict[str, str] = {
-    "northidaholabs.com": "cessnajim/northidaholabs",
-    "www.northidaholabs.com": "cessnajim/northidaholabs",
-    "bim.northidaholabs.com": "cessnajim/northidaholabs",
-    "news.latah.northidaholabs.com": "cessnajim/latah-dispatch",
-    "naturenet.ai": "cessnajim/naturenet-site",
-    "www.naturenet.ai": "cessnajim/naturenet-site",
-    "atlas.naturenet.ai": "cessnajim/naturenet-site",
-}
-_DEFAULT_PRODUCT_REPOS: dict[str, str] = {
-    "pointcloudcraft": "northidaholabs/pointcloudcraft",
-    "corridor/pcc": "northidaholabs/pointcloudcraft",
-    "laz-to-dxf": "northidaholabs/laz-to-dxf-plugins",
-    "laz-to-dxf-plugins": "northidaholabs/laz-to-dxf-plugins",
-    "northidaholabs.com": "cessnajim/northidaholabs",
-    "naturenet-site": "cessnajim/naturenet-site",
-    "naturenetdatahub": "cessnajim/naturenetdatahub",
-    "weather-brief": "cessnajim/weather-brief",
-    "rnn": "cessnajim/weather-brief",
-}
 
 
-def _resolve_repo_mapping(config: dict[str, Any] | None, key: str, defaults: dict[str, str]) -> dict[str, str]:
-    merged = dict(defaults)
+def _config_lower_map(config: dict[str, Any] | None, key: str) -> dict[str, str]:
     raw = (config or {}).get(key)
-    if isinstance(raw, dict):
-        for k, v in raw.items():
-            norm_k = str(k).strip().lower()
-            norm_v = str(v or "").strip()
-            if not norm_k:
-                continue
-            if norm_v:
-                merged[norm_k] = norm_v
-            else:
-                merged.pop(norm_k, None)
-    return merged
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        norm_k = str(k).strip().lower()
+        norm_v = str(v or "").strip()
+        if norm_k and norm_v:
+            out[norm_k] = norm_v
+    return out
+
+
+def _lookup_repo_root(config: dict[str, Any] | None, repo: str) -> str | None:
+    target = str(repo or "").strip().lower()
+    if not target:
+        return None
+    repo_roots = (config or {}).get("repo_roots") or {}
+    if not isinstance(repo_roots, dict):
+        return None
+    for k, v in repo_roots.items():
+        if str(k).strip().lower() == target and v:
+            return str(v)
+    return None
+
+
+def _pane_matches_cwd(agent_dict: dict[str, Any], wanted: Path) -> bool:
+    cwd = agent_dict.get("foreground_cwd") or agent_dict.get("cwd")
+    if not cwd:
+        return False
+    p = Path(str(cwd)).expanduser().resolve()
+    return p == wanted or wanted in p.parents
 
 
 def _infer_event_repo(event: dict[str, Any], *, config: dict[str, Any] | None = None) -> str:
-    """Resolve owner/repo from explicit refs.repo, topic, refs.pr GitHub URL, or exact lane/site/product maps."""
+    """Resolve owner/repo from explicit refs.repo, refs.pr GitHub URL, or config topic/lane/site/product maps."""
     refs = event.get("refs") or {}
     if not isinstance(refs, dict):
         refs = {}
     explicit = str(refs.get("repo") or "").strip()
     if explicit:
         return explicit
-    topic = str(event.get("topic") or "").strip()
-    if topic == "pcc.bug_reported":
-        return "northidaholabs/pointcloudcraft"
     pr_url = str(refs.get("pr") or "").strip()
     if pr_url:
         m = _GITHUB_REPO_RE.match(pr_url)
         if m:
             return m.group(1)
+    topic = str(event.get("topic") or "").strip().lower()
+    if topic:
+        topic_map = _config_lower_map(config, "topic_repos")
+        if topic in topic_map:
+            return topic_map[topic]
     lane = str(refs.get("lane") or "").strip().lower()
     if lane:
-        lane_map = _resolve_repo_mapping(config, "lane_repos", _DEFAULT_LANE_REPOS)
+        lane_map = _config_lower_map(config, "lane_repos")
         if lane in lane_map:
             return lane_map[lane]
     site_raw = str(refs.get("site") or "").strip().lower()
     if site_raw:
         host = site_raw.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
-        site_map = _resolve_repo_mapping(config, "site_repos", _DEFAULT_SITE_REPOS)
+        site_map = _config_lower_map(config, "site_repos")
         if host in site_map:
             return site_map[host]
     product = str(refs.get("product") or "").strip().lower()
     if product:
-        product_map = _resolve_repo_mapping(config, "product_repos", _DEFAULT_PRODUCT_REPOS)
+        product_map = _config_lower_map(config, "product_repos")
         if product in product_map:
             return product_map[product]
     return ""
@@ -1211,13 +1196,13 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
     repo = explicit_repo or _infer_event_repo(event, config=config)
     wanted = None
     if repo:
-        mapped = (config.get("repo_roots") or {}).get(repo)
+        mapped = _lookup_repo_root(config, repo)
         if mapped:
             wanted = Path(str(mapped)).expanduser().resolve()
         elif explicit_repo:
             return result("unavailable", f"no repo root mapped for {repo}")
 
-    def eligible(a):
+    def eligible(a, *, require_cwd: bool = True):
         if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds:
             return False
         if a.get("agent_status") not in ("idle", "done"):
@@ -1226,13 +1211,8 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
             return False
         if not a.get("pane_id"):
             return False
-        if wanted is not None:
-            cwd = a.get("foreground_cwd") or a.get("cwd")
-            if not cwd:
-                return False
-            p = Path(str(cwd)).expanduser().resolve()
-            if p != wanted and wanted not in p.parents:
-                return False
+        if require_cwd and wanted is not None and not _pane_matches_cwd(a, wanted):
+            return False
         return True
 
     prompt = build_prompt(event, seat)
@@ -1245,6 +1225,8 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         return result("unavailable", f"Herdr unavailable: {exc}")
 
     candidates = []
+    fallback_candidates = []
+    any_pane_matches_wanted = False
     allowed_sessions = seat_cfg.get("herdr_sessions")
     for s in sessions:
         if not isinstance(s, dict) or not s.get("running") or not s.get("name"):
@@ -1257,8 +1239,17 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         except Exception:
             continue
         for a in agents:
-            if eligible(a):
+            if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds or not a.get("pane_id"):
+                continue
+            if wanted is not None and _pane_matches_cwd(a, wanted):
+                any_pane_matches_wanted = True
+            if eligible(a, require_cwd=True):
                 candidates.append((name, a))
+            if wanted is not None and not explicit_repo and eligible(a, require_cwd=False):
+                fallback_candidates.append((name, a))
+    use_wanted = wanted is not None and (bool(explicit_repo) or any_pane_matches_wanted)
+    if wanted is not None and not explicit_repo and not any_pane_matches_wanted:
+        candidates = fallback_candidates
     candidates.sort(key=lambda x: 0 if x[1].get("agent_status") == "idle" else 1)
 
     preferred: tuple[str, str] | None = None
@@ -1287,7 +1278,7 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         try:
             got = query("--session", name, "agent", "get", pane).get("result", {})
             current = got.get("agent") if isinstance(got.get("agent"), dict) else got
-            if not eligible(current):
+            if not eligible(current, require_cwd=use_wanted):
                 continue
             if current.get("pane_id") != pane or current.get("agent") != a.get("agent"):
                 continue

@@ -30,6 +30,40 @@ def _router_config() -> dict[str, Any]:
             "northidaholabs/laz-to-dxf-plugins": "/home/jim/Projects/laz-to-dxf-plugins",
             "cessnajim/agent-tools": "/home/jim/Projects/agent-tools",
         },
+        "topic_repos": {
+            "pcc.bug_reported": "northidaholabs/pointcloudcraft",
+        },
+        "lane_repos": {
+            "nil": "cessnajim/northidaholabs",
+            "north_idaho_labs": "cessnajim/northidaholabs",
+            "nil_site": "cessnajim/northidaholabs",
+            "latah": "cessnajim/latah-dispatch",
+            "latah_dispatch": "cessnajim/latah-dispatch",
+            "news_latah": "cessnajim/latah-dispatch",
+            "naturenet_site": "cessnajim/naturenet-site",
+            "weather_brief": "cessnajim/weather-brief",
+            "pcc": "northidaholabs/pointcloudcraft",
+            "pointcloudcraft": "northidaholabs/pointcloudcraft",
+        },
+        "site_repos": {
+            "northidaholabs.com": "cessnajim/northidaholabs",
+            "www.northidaholabs.com": "cessnajim/northidaholabs",
+            "bim.northidaholabs.com": "cessnajim/northidaholabs",
+            "news.latah.northidaholabs.com": "cessnajim/latah-dispatch",
+            "naturenet.ai": "cessnajim/naturenet-site",
+            "www.naturenet.ai": "cessnajim/naturenet-site",
+            "atlas.naturenet.ai": "cessnajim/naturenet-site",
+        },
+        "product_repos": {
+            "pointcloudcraft": "northidaholabs/pointcloudcraft",
+            "corridor/pcc": "northidaholabs/pointcloudcraft",
+            "laz-to-dxf": "northidaholabs/laz-to-dxf-plugins",
+            "laz-to-dxf-plugins": "northidaholabs/laz-to-dxf-plugins",
+            "northidaholabs.com": "cessnajim/northidaholabs",
+            "naturenet-site": "cessnajim/naturenet-site",
+            "naturenetdatahub": "cessnajim/naturenetdatahub",
+            "weather-brief": "cessnajim/weather-brief",
+        },
         "seats": {
             "Antigravity": {
                 "adapter": "herdr_pane",
@@ -64,7 +98,19 @@ def _mock_herdr(panes: list[dict[str, Any]], prompted: list[tuple[str, str]]):
 
 
 class TestHerdrRepoInference(unittest.TestCase):
+    def test_empty_config_has_no_hidden_org_defaults(self) -> None:
+        cases = [
+            {"topic": "pcc.bug_reported", "refs": {"bug_id": "pcc-1"}},
+            {"topic": "critic.pass.outbound", "refs": {"lane": "nil"}},
+            {"topic": "agent.assist", "refs": {"site": "bim.northidaholabs.com"}},
+            {"topic": "work.done", "refs": {"product": "pointcloudcraft"}},
+        ]
+        for ev in cases:
+            with self.subTest(event=ev):
+                self.assertEqual(bus_router._infer_event_repo(ev, config={}), "")
+
     def test_infer_event_repo_variants(self) -> None:
+        cfg = _router_config()
         cases = [
             (
                 "explicit_wins",
@@ -97,7 +143,7 @@ class TestHerdrRepoInference(unittest.TestCase):
                 "cessnajim/naturenet-site",
             ),
             (
-                "pcc_bug_topic_default",
+                "pcc_bug_topic_default_from_config",
                 {"topic": "pcc.bug_reported", "refs": {"bug_id": "pcc-1"}},
                 "northidaholabs/pointcloudcraft",
             ),
@@ -164,27 +210,64 @@ class TestHerdrRepoInference(unittest.TestCase):
         ]
         for label, ev, expected in cases:
             with self.subTest(label=label):
-                self.assertEqual(bus_router._infer_event_repo(ev), expected)
+                self.assertEqual(bus_router._infer_event_repo(ev, config=cfg), expected)
 
-    def test_config_repo_maps_override_and_disable_defaults(self) -> None:
-        cfg = {
-            "lane_repos": {"nil": "", "custom_lane": "cessnajim/custom-repo"},
-            "site_repos": {"cad.northidaholabs.com": "northidaholabs/pointcloudcraft"},
-            "product_repos": {"cad.northidaholabs.com": "northidaholabs/pointcloudcraft"},
+    def test_pcc_bug_with_foreign_pr_url_routes_to_pr_repo(self) -> None:
+        cfg = _router_config()
+        ev = {
+            "topic": "pcc.bug_reported",
+            "refs": {
+                "bug_id": "pcc-99",
+                "pr": "https://github.com/cessnajim/northidaholabs/pull/99",
+            },
         }
-        self.assertEqual(bus_router._infer_event_repo({"refs": {"lane": "nil"}}, config=cfg), "")
+        self.assertEqual(bus_router._infer_event_repo(ev, config=cfg), "cessnajim/northidaholabs")
         self.assertEqual(
-            bus_router._infer_event_repo({"refs": {"lane": "custom_lane"}}, config=cfg),
-            "cessnajim/custom-repo",
-        )
-        self.assertEqual(
-            bus_router._infer_event_repo({"refs": {"site": "cad.northidaholabs.com"}}, config=cfg),
+            bus_router._infer_event_repo({"topic": "pcc.bug_reported", "refs": {"bug_id": "pcc-99"}}, config=cfg),
             "northidaholabs/pointcloudcraft",
         )
-        self.assertEqual(
-            bus_router._infer_event_repo({"refs": {"product": "cad.northidaholabs.com"}}, config=cfg),
-            "northidaholabs/pointcloudcraft",
+
+    def test_mixed_case_repo_lookup(self) -> None:
+        cfg = _router_config()
+        seat_cfg = cfg["seats"]["Antigravity"]
+        panes = [
+            {"pane_id": "w1:p3", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/northidaholabs"},
+            {"pane_id": "w1:pA", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/agent-tools"},
+        ]
+
+        ev_explicit = {
+            "topic": "work.owed",
+            "actor": "Claude Code",
+            "idempotency_key": "k-mixed-explicit",
+            "refs": {"repo": "CessnaJim/NorthIdahoLabs"},
+        }
+        prompted: list[tuple[str, str]] = []
+        dr = bus_router._deliver_herdr(ev_explicit, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes, prompted))
+        self.assertEqual(dr.status, "delivered")
+        self.assertEqual(prompted, [("default", "w1:p3")])
+
+        ev_pr = {
+            "topic": "work.done",
+            "actor": "Claude Code",
+            "idempotency_key": "k-mixed-pr",
+            "refs": {"pr": "https://github.com/CessnaJim/NorthIdahoLabs/pull/42"},
+        }
+        seen_cwds: list[str | None] = []
+
+        def fake_run(cmd: list[str], cwd: str | None, stdin_text: str | None, timeout: int) -> tuple[int, str]:
+            seen_cwds.append(cwd)
+            return 0, "ok"
+
+        res = bus_router._deliver_one(
+            ev_pr,
+            "Antigravity",
+            {"adapter": "cli_oneshot", "command": ["/bin/echo", "{prompt}"], "timeout": 10},
+            config=cfg,
+            dry_run=False,
+            run_cmd=fake_run,
         )
+        self.assertEqual(res.status, "delivered")
+        self.assertEqual(seen_cwds, ["/home/jim/Projects/northidaholabs"])
 
     def test_herdr_routes_nil_lane_only_to_nil_pane(self) -> None:
         cfg = _router_config()
@@ -205,7 +288,7 @@ class TestHerdrRepoInference(unittest.TestCase):
         self.assertEqual(dr.status, "delivered")
         self.assertEqual(prompted, [("default", "w1:p3")])
 
-        # When nil pane is busy, must return unavailable instead of spraying to pcc or agent-tools.
+        # When nil pane exists and is busy, must return unavailable instead of spraying to pcc or agent-tools.
         panes_busy = [
             {"pane_id": "w1:p2", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/pointcloudcraft"},
             {"pane_id": "w1:p3", "agent": "agy", "agent_status": "working", "interactive_ready": True, "cwd": "/home/jim/Projects/northidaholabs"},
@@ -215,6 +298,24 @@ class TestHerdrRepoInference(unittest.TestCase):
         dr_busy = bus_router._deliver_herdr(ev, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes_busy, prompted_busy))
         self.assertEqual(dr_busy.status, "unavailable")
         self.assertEqual(prompted_busy, [])
+
+    def test_herdr_inferred_mapped_repo_no_matching_pane_falls_back(self) -> None:
+        cfg = _router_config()
+        seat_cfg = cfg["seats"]["Antigravity"]
+        ev = {
+            "topic": "work.done",
+            "actor": "Claude Code",
+            "idempotency_key": "k-inferred-no-pane",
+            "refs": {"product": "northidaholabs.com"},
+        }
+        panes = [
+            {"pane_id": "w1:p2", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/pointcloudcraft"},
+            {"pane_id": "w1:pA", "agent": "agy", "agent_status": "done", "interactive_ready": True, "cwd": "/home/jim/Projects/agent-tools"},
+        ]
+        prompted: list[tuple[str, str]] = []
+        dr = bus_router._deliver_herdr(ev, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes, prompted))
+        self.assertEqual(dr.status, "delivered")
+        self.assertEqual(prompted, [("default", "w1:p2")])
 
     def test_herdr_routes_site_ref_only_to_matching_pane(self) -> None:
         cfg = _router_config()
@@ -321,32 +422,22 @@ class TestHerdrRepoInference(unittest.TestCase):
             repo="cessnajim/northidaholabs",
             actor="antigravity",
         )
-        self.assertIn("--ref repo=cessnajim/northidaholabs", with_repo["publish_template"])
-        self.assertLess(
-            with_repo["publish_template"].index("--ref repo=cessnajim/northidaholabs"),
-            with_repo["publish_template"].index("--note "),
-        )
+        self.assertTrue(with_repo["publish_template"].endswith(" --ref repo=cessnajim/northidaholabs"))
 
         without_repo = routing.resolve_route(ROOT, kind="account", actor="antigravity")
         self.assertNotIn("--ref repo=", without_repo["publish_template"])
 
-    def test_inject_repo_ref_edge_cases(self) -> None:
+    def test_append_repo_ref_skips_existing(self) -> None:
         existing = "publish.py --topic agent.assist --ref repo=cessnajim/existing --note 'hi'"
-        self.assertEqual(routing._inject_repo_ref(existing, "cessnajim/new"), existing)
+        self.assertEqual(routing._append_repo_ref(existing, "cessnajim/new"), existing)
 
         existing_eq = "publish.py --topic agent.assist --ref=repo=cessnajim/existing --note='hi'"
-        self.assertEqual(routing._inject_repo_ref(existing_eq, "cessnajim/new"), existing_eq)
+        self.assertEqual(routing._append_repo_ref(existing_eq, "cessnajim/new"), existing_eq)
 
-        note_eq = "publish.py --topic agent.assist --ref service=dns --note='check records'"
+        plain = "publish.py --topic agent.assist --ref service=dns --note 'check records'"
         self.assertEqual(
-            routing._inject_repo_ref(note_eq, "cessnajim/northidaholabs"),
-            "publish.py --topic agent.assist --ref service=dns --ref repo=cessnajim/northidaholabs --note='check records'",
-        )
-
-        quoted_note = "publish.py --topic agent.assist --ref detail='see --note below' --note 'real note'"
-        self.assertEqual(
-            routing._inject_repo_ref(quoted_note, "cessnajim/northidaholabs"),
-            "publish.py --topic agent.assist --ref detail='see --note below' --ref repo=cessnajim/northidaholabs --note 'real note'",
+            routing._append_repo_ref(plain, "cessnajim/northidaholabs"),
+            "publish.py --topic agent.assist --ref service=dns --note 'check records' --ref repo=cessnajim/northidaholabs",
         )
 
 
