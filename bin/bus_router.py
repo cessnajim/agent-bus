@@ -986,8 +986,8 @@ def _deliver_one(
         if not isinstance(argv, list) or not argv:
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail="missing command list")
         cmd = [_format_arg(str(a), ctx) for a in argv]
-        repo_roots = config.get("repo_roots") or {}
-        cwd = repo_roots.get(str(refs.get("repo", ""))) or seat_cfg.get("cwd")
+        inferred_repo = _infer_event_repo(event, config=config)
+        cwd = _lookup_repo_root(config, inferred_repo) or seat_cfg.get("cwd")
         if cwd:
             cwd = str(Path(str(cwd)).expanduser())
         stdin_text = json.dumps({k: v for k, v in event.items() if not k.startswith("_")}) if seat_cfg.get("stdin_json") else None
@@ -1091,6 +1091,82 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
     return False
 
 
+_GITHUB_REPO_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|\?|#|$)"
+)
+
+
+def _config_lower_map(config: dict[str, Any] | None, key: str) -> dict[str, str]:
+    raw = (config or {}).get(key)
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        norm_k = str(k).strip().lower()
+        norm_v = str(v or "").strip()
+        if norm_k and norm_v:
+            out[norm_k] = norm_v
+    return out
+
+
+def _lookup_repo_root(config: dict[str, Any] | None, repo: str) -> str | None:
+    target = str(repo or "").strip().lower()
+    if not target:
+        return None
+    repo_roots = (config or {}).get("repo_roots") or {}
+    if not isinstance(repo_roots, dict):
+        return None
+    for k, v in repo_roots.items():
+        if str(k).strip().lower() == target and v:
+            return str(v)
+    return None
+
+
+def _pane_matches_cwd(agent_dict: dict[str, Any], wanted: Path) -> bool:
+    cwd = agent_dict.get("foreground_cwd") or agent_dict.get("cwd")
+    if not cwd:
+        return False
+    p = Path(str(cwd)).expanduser().resolve()
+    return p == wanted or wanted in p.parents
+
+
+def _infer_event_repo(event: dict[str, Any], *, config: dict[str, Any] | None = None) -> str:
+    """Resolve owner/repo from explicit refs.repo, refs.pr GitHub URL, or config topic/lane/site/product maps."""
+    refs = event.get("refs") or {}
+    if not isinstance(refs, dict):
+        refs = {}
+    explicit = str(refs.get("repo") or "").strip()
+    if explicit:
+        return explicit
+    pr_url = str(refs.get("pr") or "").strip()
+    if pr_url:
+        m = _GITHUB_REPO_RE.match(pr_url)
+        if m:
+            return m.group(1)
+    topic = str(event.get("topic") or "").strip().lower()
+    if topic:
+        topic_map = _config_lower_map(config, "topic_repos")
+        if topic in topic_map:
+            return topic_map[topic]
+    lane = str(refs.get("lane") or "").strip().lower()
+    if lane:
+        lane_map = _config_lower_map(config, "lane_repos")
+        if lane in lane_map:
+            return lane_map[lane]
+    site_raw = str(refs.get("site") or "").strip().lower()
+    if site_raw:
+        host = site_raw.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        site_map = _config_lower_map(config, "site_repos")
+        if host in site_map:
+            return site_map[host]
+    product = str(refs.get("product") or "").strip().lower()
+    if product:
+        product_map = _config_lower_map(config, "product_repos")
+        if product in product_map:
+            return product_map[product]
+    return ""
+
+
 def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_root: Path | None = None) -> "DeliveryResult":
     key = str(event.get("idempotency_key", ""))
 
@@ -1118,13 +1194,15 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         return data
 
     refs = event.get("refs") or {}
-    repo = str(refs.get("repo") or "")
+    explicit_repo = str(refs.get("repo") or "").strip() if isinstance(refs, dict) else ""
+    repo = explicit_repo or _infer_event_repo(event, config=config)
     wanted = None
     if repo:
-        mapped = (config.get("repo_roots") or {}).get(repo)
-        if not mapped:
+        mapped = _lookup_repo_root(config, repo)
+        if mapped:
+            wanted = Path(str(mapped)).expanduser().resolve()
+        elif explicit_repo:
             return result("unavailable", f"no repo root mapped for {repo}")
-        wanted = Path(str(mapped)).expanduser().resolve()
 
     def eligible(a):
         if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds:
@@ -1135,13 +1213,8 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
             return False
         if not a.get("pane_id"):
             return False
-        if wanted is not None:
-            cwd = a.get("foreground_cwd") or a.get("cwd")
-            if not cwd:
-                return False
-            p = Path(str(cwd)).expanduser().resolve()
-            if p != wanted and wanted not in p.parents:
-                return False
+        if wanted is not None and not _pane_matches_cwd(a, wanted):
+            return False
         return True
 
     prompt = build_prompt(event, seat)

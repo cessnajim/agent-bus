@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import string
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,27 @@ def valid_kinds(routing: dict[str, Any]) -> list[str]:
     return sorted(str(k) for k in kinds)
 
 
+def _template_uses_field(tmpl: str, field: str) -> bool:
+    for _, field_name, _, _ in string.Formatter().parse(tmpl):
+        if field_name is not None and field_name.split(".", 1)[0].split("[", 1)[0] == field:
+            return True
+    return False
+
+
+def _append_repo_ref(publish_template: str, repo_tok: str) -> str:
+    """Append --ref repo=<repo_tok> unless repo= is already present."""
+    try:
+        tokens = shlex.split(publish_template)
+    except ValueError:
+        tokens = publish_template.split()
+    for i, tok in enumerate(tokens):
+        if tok == "--ref" and i + 1 < len(tokens) and tokens[i + 1].startswith("repo="):
+            return publish_template
+        if tok.startswith("--ref=repo="):
+            return publish_template
+    return f"{publish_template} --ref repo={repo_tok}"
+
+
 def resolve_route(
     root: Path,
     *,
@@ -141,7 +163,12 @@ def resolve_route(
     owner_tok = shlex.quote(owner)
     topic = str(spec.get("topic") or "work.owed")
     tmpl = str(spec.get("template") or "")
-    publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok) if tmpl else ""
+    if tmpl:
+        publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok)
+        if not _template_uses_field(tmpl, "repo") and repo_raw:
+            publish_template = _append_repo_ref(publish_template, repo_tok)
+    else:
+        publish_template = ""
 
     wait_topic = str(spec.get("wait_topic") or "").strip()
     wait_refs = spec.get("wait_refs") or {}
