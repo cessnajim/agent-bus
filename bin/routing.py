@@ -154,6 +154,7 @@ def resolve_route(
                 f"--actor {actor_tok}",
                 f"--topic {wait_topic}",
                 *ref_parts,
+                "--after-key <request-key>",
                 "--timeout 900",
             ]
         )

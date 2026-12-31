@@ -380,6 +380,180 @@ class TestEphemeralWait(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=2)
 
+    def test_topic_only_wait_does_not_steal_routed_work(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "claude-code",
+                "--topic", "work.owed",
+                "--timeout", "5",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            time.sleep(0.35)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(_wait_rows(self.root), [])
+            publish.publish_event(
+                topic="work.owed",
+                actor="Grok Bot",
+                key="k-wo-steal",
+                refs={"work_id": "wo-steal", "owner": "Claude Code", "repo": "cessnajim/agent-bus", "done": "pr_merged"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            calls: list[list[str]] = []
+            res = bus_router.route_pending(
+                self.root,
+                _base_router_config(),
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([(r.event_key, r.status) for r in res], [("k-wo-steal", "delivered")])
+            proc.terminate()
+            proc.communicate(timeout=3)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_unseen_after_key_defers_lease_until_key_seen(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "busctl.py"),
+                "wait",
+                "--actor", "antigravity",
+                "--topic", "agent.assist",
+                "--ref", "request_id=ak1",
+                "--ref", "action=resolved",
+                "--after-key", "k-not-yet",
+                "--timeout", "10",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+        )
+        try:
+            time.sleep(0.35)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(_wait_rows(self.root), [])
+            publish.publish_event(
+                topic="agent.assist",
+                actor="Grok Bot",
+                key="k-before",
+                refs={"request_id": "ak1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+                root=self.root,
+                skip_hooks=True,
+            )
+            calls: list[list[str]] = []
+            res = bus_router.route_pending(
+                self.root,
+                _base_router_config(),
+                dry_run=False,
+                run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([(r.event_key, r.status) for r in res], [("k-before", "delivered")])
+            proc.terminate()
+            proc.communicate(timeout=3)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_orphaned_waiter_exits_and_router_delivers(self) -> None:
+        # Spawn a short-lived parent that spawns busctl.py wait and immediately exits.
+        parent_code = (
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([{sys.executable!r}, {str(ROOT / 'bin' / 'busctl.py')!r}, "
+            "'wait', '--actor', 'antigravity', '--topic', 'agent.assist', "
+            "'--ref', 'request_id=orp1', '--ref', 'action=resolved', '--timeout', '30'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "print(p.pid, flush=True); "
+            "time.sleep(0.35)"
+        )
+        parent = subprocess.run(
+            [sys.executable, "-c", parent_code],
+            capture_output=True,
+            text=True,
+            env=_env(self.root),
+            cwd=str(self.root),
+            timeout=10,
+            check=True,
+        )
+        child_pid = int(parent.stdout.strip())
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        self.assertEqual(_wait_rows(self.root), [])
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-orp1",
+            refs={"request_id": "orp1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        calls: list[list[str]] = []
+        res = bus_router.route_pending(
+            self.root,
+            _base_router_config(),
+            dry_run=False,
+            run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.event_key, r.status) for r in res], [("k-orp1", "delivered")])
+
+    def test_broken_pipe_on_stdout_unclaims_and_router_delivers(self) -> None:
+        import bus_wait
+        from unittest import mock
+
+        publish.publish_event(
+            topic="agent.assist",
+            actor="Grok Bot",
+            key="k-bpipe",
+            refs={"request_id": "bp1", "requester": "Antigravity", "helper": "Grok Bot", "action": "resolved", "service": "gh"},
+            root=self.root,
+            skip_hooks=True,
+        )
+        with mock.patch.object(sys.stdout, "write", side_effect=BrokenPipeError("broken pipe")):
+            rc = bus_wait.wait_main(
+                [
+                    "--actor", "antigravity",
+                    "--topic", "agent.assist",
+                    "--ref", "request_id=bp1",
+                    "--ref", "action=resolved",
+                    "--since", "2026-01-01T00:00:00+00:00",
+                    "--timeout", "5",
+                ],
+                root=self.root,
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(_wait_rows(self.root), [])
+        calls: list[list[str]] = []
+        res = bus_router.route_pending(
+            self.root,
+            _base_router_config(),
+            dry_run=False,
+            run_cmd=lambda cmd, *a: (calls.append(cmd) or (0, "ok")),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([(r.event_key, r.status) for r in res], [("k-bpipe", "delivered")])
+
     def test_partial_jsonl_line_waits_for_newline(self) -> None:
         ev_file = self.root / "events" / "2026-12-30.jsonl"
         full_ev = {
@@ -1474,6 +1648,15 @@ class TestRoutingDirectoryAndValidation(unittest.TestCase):
                 self.assertEqual(doc["owner"], expected_owner)
                 self.assertEqual(doc["topic"], expected_topic)
                 self.assertIn("publish_template", doc)
+                self.assertIn("--after-key", doc["wait_template"])
+
+        import routing
+        r_doc = routing.load_routing(self.root)
+        for kind_name in r_doc["kind_routes"]:
+            with self.subTest(kind_wait_template=kind_name):
+                res_k = _run_busctl(self.root, "route", "--kind", kind_name, "--json")
+                self.assertEqual(res_k.returncode, 0, res_k.stderr)
+                self.assertIn("--after-key", json.loads(res_k.stdout)["wait_template"])
 
         bad = _run_busctl(self.root, "route", "--kind", "nonexistent_kind")
         self.assertEqual(bad.returncode, 2)

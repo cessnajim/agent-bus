@@ -1699,6 +1699,43 @@ def route_pending(
             _persist_state(export_delivered=True)
             save_failed()
 
+        def _make_deferred_entry(
+            ev: dict[str, Any],
+            key: str,
+            seat: str,
+            *,
+            next_retry_at: str,
+            last_error: str,
+            alert_status: str,
+        ) -> dict[str, Any]:
+            clean = {k: v for k, v in ev.items() if not k.startswith("_")}
+            ev_refs = clean.get("refs") or {}
+            return {
+                "event_key": key,
+                "seat": seat,
+                "attempts": 0,
+                "max_attempts": max_attempts,
+                "next_retry_at": next_retry_at,
+                "last_error": last_error,
+                "adapter_trace": [],
+                "event": {
+                    "topic": clean.get("topic"),
+                    "actor": clean.get("actor"),
+                    "idempotency_key": key,
+                    "ts": clean.get("ts"),
+                    "work_id": ev_refs.get("work_id"),
+                    "owner": ev_refs.get("owner"),
+                    "note": _redact(clean.get("note", ""), config)[:400],
+                },
+                "delivery_event": clean,
+                "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
+                "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
+                "status": "retrying",
+                "first_failed_at": _iso(now),
+                "updated_at": _iso(now),
+                "alert_status": alert_status,
+            }
+
         def mark_delivered(fid, seat, wakes):
             nonlocal delivered_dirty
             delivered_keys[fid] = _iso(now)
@@ -2044,33 +2081,14 @@ def route_pending(
                 if cur_in_flight >= max_if and (_seat_detach_enabled(seats_cfg[seat]) or cur_in_flight > 0):
                     next_at = _iso(now + 60)
                     if not dry_run:
-                        clean = {k: v for k, v in ev.items() if not k.startswith("_")}
-                        ev_refs = clean.get("refs") or {}
-                        entries[dedupe_id] = {
-                            "event_key": key,
-                            "seat": seat,
-                            "attempts": 0,
-                            "max_attempts": max_attempts,
-                            "next_retry_at": next_at,
-                            "last_error": f"deferred by max_in_flight ({cur_in_flight}/{max_if})",
-                            "adapter_trace": [],
-                            "event": {
-                                "topic": clean.get("topic"),
-                                "actor": clean.get("actor"),
-                                "idempotency_key": key,
-                                "ts": clean.get("ts"),
-                                "work_id": ev_refs.get("work_id"),
-                                "owner": ev_refs.get("owner"),
-                                "note": _redact(clean.get("note", ""), config)[:400],
-                            },
-                            "delivery_event": clean,
-                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
-                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
-                            "status": "retrying",
-                            "first_failed_at": _iso(now),
-                            "updated_at": _iso(now),
-                            "alert_status": "rate_deferred",
-                        }
+                        entries[dedupe_id] = _make_deferred_entry(
+                            ev,
+                            key,
+                            seat,
+                            next_retry_at=next_at,
+                            last_error=f"deferred by max_in_flight ({cur_in_flight}/{max_if})",
+                            alert_status="rate_deferred",
+                        )
                         save_failed()
                     results.append(DeliveryResult(
                         seat=seat,
@@ -2085,33 +2103,14 @@ def route_pending(
                 if len(wakes) >= max_wakes:
                     next_at = _iso(min(wakes) + rate_window)
                     if not dry_run:
-                        clean = {k: v for k, v in ev.items() if not k.startswith("_")}
-                        ev_refs = clean.get("refs") or {}
-                        entries[dedupe_id] = {
-                            "event_key": key,
-                            "seat": seat,
-                            "attempts": 0,
-                            "max_attempts": max_attempts,
-                            "next_retry_at": next_at,
-                            "last_error": f"rate limited ({len(wakes)}/{max_wakes} in {rate_window}s)",
-                            "adapter_trace": [],
-                            "event": {
-                                "topic": clean.get("topic"),
-                                "actor": clean.get("actor"),
-                                "idempotency_key": key,
-                                "ts": clean.get("ts"),
-                                "work_id": ev_refs.get("work_id"),
-                                "owner": ev_refs.get("owner"),
-                                "note": _redact(clean.get("note", ""), config)[:400],
-                            },
-                            "delivery_event": clean,
-                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
-                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
-                            "status": "retrying",
-                            "first_failed_at": _iso(now),
-                            "updated_at": _iso(now),
-                            "alert_status": "rate_deferred",
-                        }
+                        entries[dedupe_id] = _make_deferred_entry(
+                            ev,
+                            key,
+                            seat,
+                            next_retry_at=next_at,
+                            last_error=f"rate limited ({len(wakes)}/{max_wakes} in {rate_window}s)",
+                            alert_status="rate_deferred",
+                        )
                         save_failed()
                     results.append(DeliveryResult(
                         seat=seat,
@@ -2141,33 +2140,14 @@ def route_pending(
                             detail=f"waiter {w_id} pid={w_pid}",
                         ))
                     else:
-                        clean = {k: v for k, v in ev.items() if not k.startswith("_")}
-                        ev_refs = clean.get("refs") or {}
-                        entries[dedupe_id] = {
-                            "event_key": key,
-                            "seat": seat,
-                            "attempts": 0,
-                            "max_attempts": max_attempts,
-                            "next_retry_at": _iso(now + 10),
-                            "last_error": f"deferred to live waiter {w_id} pid={w_pid}",
-                            "adapter_trace": [],
-                            "event": {
-                                "topic": clean.get("topic"),
-                                "actor": clean.get("actor"),
-                                "idempotency_key": key,
-                                "ts": clean.get("ts"),
-                                "work_id": ev_refs.get("work_id"),
-                                "owner": ev_refs.get("owner"),
-                                "note": _redact(clean.get("note", ""), config)[:400],
-                            },
-                            "delivery_event": clean,
-                            "source_file": str(ev["_source_file"]) if ev.get("_source_file") else None,
-                            "source_line": int(ev["_source_line"]) if isinstance(ev.get("_source_line"), int) else None,
-                            "status": "retrying",
-                            "first_failed_at": _iso(now),
-                            "updated_at": _iso(now),
-                            "alert_status": "waiter_deferred",
-                        }
+                        entries[dedupe_id] = _make_deferred_entry(
+                            ev,
+                            key,
+                            seat,
+                            next_retry_at=_iso(now + 10),
+                            last_error=f"deferred to live waiter {w_id} pid={w_pid}",
+                            alert_status="waiter_deferred",
+                        )
                         save_failed()
                         results.append(DeliveryResult(
                             seat=seat, event_key=key, adapter="waiter", status="waiter_deferred",

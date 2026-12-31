@@ -288,6 +288,10 @@ def _scan_for_match(
             if after_key and not seen_after_key:
                 if ev.get("idempotency_key") == after_key:
                     seen_after_key = True
+                    # Return immediately so the caller registers its lease with exact
+                    # post-after_key bounds before scanning any subsequent line.
+                    offsets[f] = pos
+                    return None, True
                 continue
             if since_dt is not None and not _event_after_since(ev, since_dt):
                 continue
@@ -346,6 +350,26 @@ def _eof_position(events_dir: Path) -> tuple[str | None, int | None]:
     return last_name, counts[last_name]
 
 
+def _arm_parent_death_signal(initial_ppid: int) -> bool:
+    """On Linux, ask kernel to SIGTERM this waiter if its parent exits; return True if already orphaned."""
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl.argtypes = [
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            libc.prctl.restype = ctypes.c_int
+            # PR_SET_PDEATHSIG = 1
+            libc.prctl(1, int(signal.SIGTERM), 0, 0, 0)
+        except (OSError, AttributeError):
+            pass
+    return os.getppid() != initial_ppid
+
+
 def wait_for_event(
     root: Path,
     *,
@@ -356,46 +380,51 @@ def wait_for_event(
     since_dt: datetime | None = None,
     timeout_s: float = 900.0,
     use_lease: bool = True,
+    claim_id_out: list[str] | None = None,
 ) -> dict[str, Any] | None:
     events_dir = root / "events"
     events_dir.mkdir(parents=True, exist_ok=True)
     refs_filter = match_refs or {}
     now_ts = time.time()
     deadline_mono = time.monotonic() + max(0.0, float(timeout_s))
+    initial_ppid = os.getppid()
 
-    # Compute scan offsets before registering lease so the lease records the exact
-    # lower bound and cannot suppress backlog/retry events the waiter will never see.
+    # Compute scan offsets before registering lease so the lease records exact
+    # lower bounds and cannot suppress backlog/retry events the waiter will never see.
     offsets, seen_after_key = _init_scan_state(events_dir, after_key=after_key, since_dt=since_dt)
-    min_file: str | None = None
-    min_line: int | None = None
-    min_lines: dict[str, Any] | None = None
-    min_event_ts: float = float(int(now_ts))
-    min_ts_exclusive = False
-    if since_dt is not None:
-        min_event_ts = since_dt.timestamp()
-        min_ts_exclusive = True
-    elif after_key:
-        min_lines = _offsets_to_min_lines(events_dir, offsets)
-        non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
-        if non_meta:
-            last_name = max(non_meta)
-            min_file, min_line = last_name, non_meta[last_name]
-    else:
-        min_lines = _eof_line_counts(events_dir)
-        non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
-        if non_meta:
-            last_name = max(non_meta)
-            min_file, min_line = last_name, non_meta[last_name]
 
-    # Unfiltered waits (--topic * with no --ref) never register a lease so they
-    # cannot silently swallow unrelated routed work for the seat.
-    topic_tokens = [p.strip() for p in topic_pattern.split(",") if p.strip()]
-    has_narrow_filter = bool(refs_filter) or bool(topic_tokens and not any(p == "*" for p in topic_tokens))
-    effective_use_lease = bool(use_lease and has_narrow_filter)
+    # Require at least one --ref filter before registering a lease so neither
+    # unfiltered nor topic-only waits can swallow unrelated routed work for the seat.
+    effective_use_lease = bool(use_lease and bool(refs_filter))
 
     store: router_store.RouterStore | None = None
     waiter_id: str | None = None
-    if effective_use_lease:
+
+    def _register_lease() -> None:
+        nonlocal store, waiter_id
+        if not effective_use_lease or waiter_id is not None:
+            return
+        reg_now = time.time()
+        min_file: str | None = None
+        min_line: int | None = None
+        min_lines: dict[str, Any] | None = None
+        min_event_ts: float = float(int(reg_now))
+        min_ts_exclusive = False
+        if since_dt is not None:
+            min_event_ts = since_dt.timestamp()
+            min_ts_exclusive = True
+        elif after_key:
+            min_lines = _offsets_to_min_lines(events_dir, offsets)
+            non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
+            if non_meta:
+                last_name = max(non_meta)
+                min_file, min_line = last_name, non_meta[last_name]
+        else:
+            min_lines = _eof_line_counts(events_dir)
+            non_meta = {k: int(v) for k, v in min_lines.items() if k != "_sealed_before"}
+            if non_meta:
+                last_name = max(non_meta)
+                min_file, min_line = last_name, non_meta[last_name]
         store = router_store.RouterStore(root / "state" / "router")
         waiter_id = f"w-{os.getpid()}-{secrets.token_hex(6)}"
         store.register_waiter(
@@ -404,14 +433,19 @@ def wait_for_event(
             pid=os.getpid(),
             topic=topic_pattern,
             match_refs=refs_filter,
-            expires_at=now_ts + max(0.0, float(timeout_s)) + 15.0,
-            now_ts=now_ts,
+            expires_at=max(reg_now, now_ts) + max(0.0, float(timeout_s)) + 15.0,
+            now_ts=reg_now,
             min_event_ts=min_event_ts,
             min_file=min_file,
             min_line=min_line,
             min_lines=min_lines,
             min_ts_exclusive=min_ts_exclusive,
         )
+
+    # Defer lease registration while --after-key has not yet been seen so matching
+    # pre-key events are never stalled as waiter_deferred.
+    if not (after_key and not seen_after_key):
+        _register_lease()
 
     matched: dict[str, Any] | None = None
     interrupted = False
@@ -429,7 +463,13 @@ def wait_for_event(
 
     watcher = _InotifyWatcher(events_dir)
     try:
-        while True:
+        if _arm_parent_death_signal(initial_ppid):
+            interrupted = True
+        while not interrupted:
+            if os.getppid() != initial_ppid:
+                interrupted = True
+                break
+            was_seen = seen_after_key
             ev, seen_after_key = _scan_for_match(
                 events_dir,
                 offsets,
@@ -439,6 +479,9 @@ def wait_for_event(
                 seen_after_key=seen_after_key,
                 since_dt=since_dt,
             )
+            if after_key and not was_seen and seen_after_key:
+                _register_lease()
+                continue
             if ev is not None:
                 if store is not None and waiter_id is not None:
                     ev_key = str(ev.get("idempotency_key") or "")
@@ -461,6 +504,8 @@ def wait_for_event(
                                 now_ts=time.time(),
                                 grace_seconds=3600.0,
                             )
+                            if claim_id_out is not None:
+                                claim_id_out.append(waiter_id)
                         except _WaitInterrupted:
                             matched = None
                             interrupted = True
@@ -513,6 +558,8 @@ def wait_for_event(
                                 now_ts=time.time(),
                                 grace_seconds=3600.0,
                             )
+                            if claim_id_out is not None:
+                                claim_id_out.append(waiter_id)
                         except (sqlite3.Error, OSError) as exc:
                             try:
                                 store.unregister_waiter(waiter_id)
@@ -564,6 +611,7 @@ def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int
         print("--timeout must be >= 0", file=sys.stderr)
         return EXIT_ERROR
 
+    claimed_ids: list[str] = []
     try:
         ev = wait_for_event(
             bus_dir,
@@ -574,6 +622,7 @@ def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int
             since_dt=since_dt,
             timeout_s=args.timeout,
             use_lease=not args.no_lease,
+            claim_id_out=claimed_ids,
         )
     except WaitClaimError as exc:
         print(
@@ -599,7 +648,16 @@ def wait_main(argv: list[str] | None = None, *, root: Path | None = None) -> int
             file=sys.stderr,
         )
         return EXIT_TIMEOUT
-    print(json.dumps(ev, ensure_ascii=False))
+    try:
+        sys.stdout.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        if claimed_ids:
+            try:
+                router_store.RouterStore(bus_dir / "state" / "router").delete_waiter(claimed_ids[0])
+            except (sqlite3.Error, OSError):
+                pass
+        return EXIT_ERROR
     return EXIT_MATCH
 
 

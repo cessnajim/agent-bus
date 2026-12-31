@@ -670,6 +670,22 @@ class RouterStore:
         finally:
             conn.close()
 
+    def delete_waiter(self, waiter_id: str) -> None:
+        """Unconditionally remove a waiter row (even if claimed), e.g. on stdout BrokenPipeError."""
+        if not self.db_path.is_file():
+            return
+        conn = _open_conn(self.db_path, create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM waiters WHERE waiter_id = ?", (str(waiter_id),))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
     def claim_waiter_match(
         self,
         waiter_id: str,
@@ -751,19 +767,17 @@ class RouterStore:
             has_min_lines = "min_lines_json" in cols
             has_exclusive = "min_ts_exclusive" in cols
             has_start_ticks = "pid_start_ticks" in cols
-            base_cols = [
+            sel_cols = ", ".join([
                 "waiter_id", "seat", "pid", "topic", "match_refs_json",
                 "expires_at", "claimed_event_key",
-            ]
-            if has_bounds:
-                base_cols.extend(["min_event_ts", "min_file", "min_line"])
-            if has_min_lines:
-                base_cols.append("min_lines_json")
-            if has_exclusive:
-                base_cols.append("min_ts_exclusive")
-            if has_start_ticks:
-                base_cols.append("pid_start_ticks")
-            sel_cols = ", ".join(base_cols)
+                *[
+                    c for c in (
+                        "min_event_ts", "min_file", "min_line",
+                        "min_lines_json", "min_ts_exclusive", "pid_start_ticks",
+                    )
+                    if c in cols
+                ],
+            ])
             # First check claimed waiters for this exact event key (survives fast waiter exit).
             if event_key:
                 claimed_row = conn.execute(
