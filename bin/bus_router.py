@@ -987,7 +987,7 @@ def _deliver_one(
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail="missing command list")
         cmd = [_format_arg(str(a), ctx) for a in argv]
         repo_roots = config.get("repo_roots") or {}
-        inferred_repo = _infer_event_repo(event)
+        inferred_repo = _infer_event_repo(event, config=config)
         cwd = repo_roots.get(inferred_repo) or seat_cfg.get("cwd")
         if cwd:
             cwd = str(Path(str(cwd)).expanduser())
@@ -1092,15 +1092,14 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
     return False
 
 
-_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)")
-_LANE_REPO_MAP = {
+_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|$)")
+_DEFAULT_LANE_REPOS: dict[str, str] = {
     "nil": "cessnajim/northidaholabs",
     "north_idaho_labs": "cessnajim/northidaholabs",
     "nil_site": "cessnajim/northidaholabs",
     "latah": "cessnajim/latah-dispatch",
     "latah_dispatch": "cessnajim/latah-dispatch",
     "news_latah": "cessnajim/latah-dispatch",
-    "naturenet": "cessnajim/naturenet-site",
     "naturenet_site": "cessnajim/naturenet-site",
     "weather_brief": "cessnajim/weather-brief",
     "rnn": "cessnajim/weather-brief",
@@ -1108,10 +1107,46 @@ _LANE_REPO_MAP = {
     "corridor": "northidaholabs/pointcloudcraft",
     "pointcloudcraft": "northidaholabs/pointcloudcraft",
 }
+_DEFAULT_SITE_REPOS: dict[str, str] = {
+    "northidaholabs.com": "cessnajim/northidaholabs",
+    "www.northidaholabs.com": "cessnajim/northidaholabs",
+    "bim.northidaholabs.com": "cessnajim/northidaholabs",
+    "news.latah.northidaholabs.com": "cessnajim/latah-dispatch",
+    "naturenet.ai": "cessnajim/naturenet-site",
+    "www.naturenet.ai": "cessnajim/naturenet-site",
+    "atlas.naturenet.ai": "cessnajim/naturenet-site",
+}
+_DEFAULT_PRODUCT_REPOS: dict[str, str] = {
+    "pointcloudcraft": "northidaholabs/pointcloudcraft",
+    "corridor/pcc": "northidaholabs/pointcloudcraft",
+    "laz-to-dxf": "northidaholabs/laz-to-dxf-plugins",
+    "laz-to-dxf-plugins": "northidaholabs/laz-to-dxf-plugins",
+    "northidaholabs.com": "cessnajim/northidaholabs",
+    "naturenet-site": "cessnajim/naturenet-site",
+    "naturenetdatahub": "cessnajim/naturenetdatahub",
+    "weather-brief": "cessnajim/weather-brief",
+    "rnn": "cessnajim/weather-brief",
+}
 
 
-def _infer_event_repo(event: dict[str, Any]) -> str:
-    """Resolve owner/repo from explicit refs.repo, topic, GitHub URLs, lane, site, or product."""
+def _resolve_repo_mapping(config: dict[str, Any] | None, key: str, defaults: dict[str, str]) -> dict[str, str]:
+    merged = dict(defaults)
+    raw = (config or {}).get(key)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            norm_k = str(k).strip().lower()
+            norm_v = str(v or "").strip()
+            if not norm_k:
+                continue
+            if norm_v:
+                merged[norm_k] = norm_v
+            else:
+                merged.pop(norm_k, None)
+    return merged
+
+
+def _infer_event_repo(event: dict[str, Any], *, config: dict[str, Any] | None = None) -> str:
+    """Resolve owner/repo from explicit refs.repo, topic, refs.pr GitHub URL, or exact lane/site/product maps."""
     refs = event.get("refs") or {}
     if not isinstance(refs, dict):
         refs = {}
@@ -1121,36 +1156,27 @@ def _infer_event_repo(event: dict[str, Any]) -> str:
     topic = str(event.get("topic") or "").strip()
     if topic == "pcc.bug_reported":
         return "northidaholabs/pointcloudcraft"
-    for url_key in ("pr", "proof"):
-        val = str(refs.get(url_key) or "").strip()
-        if val:
-            m = _GITHUB_REPO_RE.match(val)
-            if m:
-                return m.group(1)
+    pr_url = str(refs.get("pr") or "").strip()
+    if pr_url:
+        m = _GITHUB_REPO_RE.match(pr_url)
+        if m:
+            return m.group(1)
     lane = str(refs.get("lane") or "").strip().lower()
-    if lane in _LANE_REPO_MAP:
-        return _LANE_REPO_MAP[lane]
+    if lane:
+        lane_map = _resolve_repo_mapping(config, "lane_repos", _DEFAULT_LANE_REPOS)
+        if lane in lane_map:
+            return lane_map[lane]
     site_raw = str(refs.get("site") or "").strip().lower()
     if site_raw:
         host = site_raw.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
-        if host == "news.latah.northidaholabs.com":
-            return "cessnajim/latah-dispatch"
-        if host == "northidaholabs.com" or host.endswith(".northidaholabs.com"):
-            return "cessnajim/northidaholabs"
-        if host == "naturenet.ai" or host.endswith(".naturenet.ai"):
-            return "cessnajim/naturenet-site"
+        site_map = _resolve_repo_mapping(config, "site_repos", _DEFAULT_SITE_REPOS)
+        if host in site_map:
+            return site_map[host]
     product = str(refs.get("product") or "").strip().lower()
     if product:
-        if "pointcloudcraft" in product or "corridor/pcc" in product:
-            return "northidaholabs/pointcloudcraft"
-        if "laz-to-dxf" in product:
-            return "northidaholabs/laz-to-dxf-plugins"
-        if "northidaholabs.com" in product:
-            return "cessnajim/northidaholabs"
-        if "naturenet" in product:
-            return "cessnajim/naturenet-site"
-        if "weather-brief" in product or product == "rnn":
-            return "cessnajim/weather-brief"
+        product_map = _resolve_repo_mapping(config, "product_repos", _DEFAULT_PRODUCT_REPOS)
+        if product in product_map:
+            return product_map[product]
     return ""
 
 
@@ -1181,13 +1207,15 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         return data
 
     refs = event.get("refs") or {}
-    repo = _infer_event_repo(event)
+    explicit_repo = str(refs.get("repo") or "").strip() if isinstance(refs, dict) else ""
+    repo = explicit_repo or _infer_event_repo(event, config=config)
     wanted = None
     if repo:
         mapped = (config.get("repo_roots") or {}).get(repo)
-        if not mapped:
+        if mapped:
+            wanted = Path(str(mapped)).expanduser().resolve()
+        elif explicit_repo:
             return result("unavailable", f"no repo root mapped for {repo}")
-        wanted = Path(str(mapped)).expanduser().resolve()
 
     def eligible(a):
         if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds:
