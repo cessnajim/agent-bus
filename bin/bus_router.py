@@ -987,7 +987,8 @@ def _deliver_one(
             return DeliveryResult(seat=seat, event_key=key, adapter=adapter, status="error", detail="missing command list")
         cmd = [_format_arg(str(a), ctx) for a in argv]
         repo_roots = config.get("repo_roots") or {}
-        cwd = repo_roots.get(str(refs.get("repo", ""))) or seat_cfg.get("cwd")
+        inferred_repo = _infer_event_repo(event)
+        cwd = repo_roots.get(inferred_repo) or seat_cfg.get("cwd")
         if cwd:
             cwd = str(Path(str(cwd)).expanduser())
         stdin_text = json.dumps({k: v for k, v in event.items() if not k.startswith("_")}) if seat_cfg.get("stdin_json") else None
@@ -1091,6 +1092,68 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
     return False
 
 
+_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)")
+_LANE_REPO_MAP = {
+    "nil": "cessnajim/northidaholabs",
+    "north_idaho_labs": "cessnajim/northidaholabs",
+    "nil_site": "cessnajim/northidaholabs",
+    "latah": "cessnajim/latah-dispatch",
+    "latah_dispatch": "cessnajim/latah-dispatch",
+    "news_latah": "cessnajim/latah-dispatch",
+    "naturenet": "cessnajim/naturenet-site",
+    "naturenet_site": "cessnajim/naturenet-site",
+    "weather_brief": "cessnajim/weather-brief",
+    "rnn": "cessnajim/weather-brief",
+    "pcc": "northidaholabs/pointcloudcraft",
+    "corridor": "northidaholabs/pointcloudcraft",
+    "pointcloudcraft": "northidaholabs/pointcloudcraft",
+}
+
+
+def _infer_event_repo(event: dict[str, Any]) -> str:
+    """Resolve owner/repo from explicit refs.repo, topic, GitHub URLs, lane, site, or product."""
+    refs = event.get("refs") or {}
+    if not isinstance(refs, dict):
+        refs = {}
+    explicit = str(refs.get("repo") or "").strip()
+    if explicit:
+        return explicit
+    topic = str(event.get("topic") or "").strip()
+    if topic == "pcc.bug_reported":
+        return "northidaholabs/pointcloudcraft"
+    for url_key in ("pr", "proof"):
+        val = str(refs.get(url_key) or "").strip()
+        if val:
+            m = _GITHUB_REPO_RE.match(val)
+            if m:
+                return m.group(1)
+    lane = str(refs.get("lane") or "").strip().lower()
+    if lane in _LANE_REPO_MAP:
+        return _LANE_REPO_MAP[lane]
+    site_raw = str(refs.get("site") or "").strip().lower()
+    if site_raw:
+        host = site_raw.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        if host == "news.latah.northidaholabs.com":
+            return "cessnajim/latah-dispatch"
+        if host == "northidaholabs.com" or host.endswith(".northidaholabs.com"):
+            return "cessnajim/northidaholabs"
+        if host == "naturenet.ai" or host.endswith(".naturenet.ai"):
+            return "cessnajim/naturenet-site"
+    product = str(refs.get("product") or "").strip().lower()
+    if product:
+        if "pointcloudcraft" in product or "corridor/pcc" in product:
+            return "northidaholabs/pointcloudcraft"
+        if "laz-to-dxf" in product:
+            return "northidaholabs/laz-to-dxf-plugins"
+        if "northidaholabs.com" in product:
+            return "cessnajim/northidaholabs"
+        if "naturenet" in product:
+            return "cessnajim/naturenet-site"
+        if "weather-brief" in product or product == "rnn":
+            return "cessnajim/weather-brief"
+    return ""
+
+
 def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_root: Path | None = None) -> "DeliveryResult":
     key = str(event.get("idempotency_key", ""))
 
@@ -1118,7 +1181,7 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         return data
 
     refs = event.get("refs") or {}
-    repo = str(refs.get("repo") or "")
+    repo = _infer_event_repo(event)
     wanted = None
     if repo:
         mapped = (config.get("repo_roots") or {}).get(repo)

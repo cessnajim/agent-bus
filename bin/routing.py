@@ -141,7 +141,17 @@ def resolve_route(
     owner_tok = shlex.quote(owner)
     topic = str(spec.get("topic") or "work.owed")
     tmpl = str(spec.get("template") or "")
-    publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok) if tmpl else ""
+    if tmpl:
+        publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok)
+        if "{repo}" not in tmpl and repo_raw:
+            repo_flag = f"--ref repo={repo_tok}"
+            if " --note " in publish_template:
+                head, tail = publish_template.split(" --note ", 1)
+                publish_template = f"{head} {repo_flag} --note {tail}"
+            else:
+                publish_template = f"{publish_template} {repo_flag}"
+    else:
+        publish_template = ""
 
     wait_topic = str(spec.get("wait_topic") or "").strip()
     wait_refs = spec.get("wait_refs") or {}
