@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import string
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,13 @@ def valid_kinds(routing: dict[str, Any]) -> list[str]:
     return sorted(str(k) for k in kinds)
 
 
+def _template_uses_field(tmpl: str, field: str) -> bool:
+    for _, field_name, _, _ in string.Formatter().parse(tmpl):
+        if field_name is not None and field_name.split(".", 1)[0].split("[", 1)[0] == field:
+            return True
+    return False
+
+
 def _append_repo_ref(publish_template: str, repo_tok: str) -> str:
     """Append --ref repo=<repo_tok> unless repo= is already present."""
     try:
@@ -157,7 +165,7 @@ def resolve_route(
     tmpl = str(spec.get("template") or "")
     if tmpl:
         publish_template = tmpl.format(actor=actor_tok, owner=owner_tok, repo=repo_tok)
-        if "{repo}" not in tmpl and repo_raw:
+        if not _template_uses_field(tmpl, "repo") and repo_raw:
             publish_template = _append_repo_ref(publish_template, repo_tok)
     else:
         publish_template = ""

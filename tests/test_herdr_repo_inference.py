@@ -158,6 +158,21 @@ class TestHerdrRepoInference(unittest.TestCase):
                 "cessnajim/weather-brief",
             ),
             (
+                "github_pr_url_query_terminator",
+                {"topic": "work.done", "refs": {"pr": "https://github.com/cessnajim/weather-brief?tab=x"}},
+                "cessnajim/weather-brief",
+            ),
+            (
+                "github_pr_url_fragment_terminator",
+                {"topic": "work.done", "refs": {"pr": "https://github.com/cessnajim/weather-brief#readme"}},
+                "cessnajim/weather-brief",
+            ),
+            (
+                "github_pr_url_www_host",
+                {"topic": "work.done", "refs": {"pr": "https://www.github.com/cessnajim/weather-brief/pull/55"}},
+                "cessnajim/weather-brief",
+            ),
+            (
                 "pr_beats_disagreeing_lane",
                 {"topic": "work.done", "refs": {"pr": "https://github.com/cessnajim/weather-brief/pull/55", "lane": "nil"}},
                 "cessnajim/weather-brief",
@@ -299,7 +314,7 @@ class TestHerdrRepoInference(unittest.TestCase):
         self.assertEqual(dr_busy.status, "unavailable")
         self.assertEqual(prompted_busy, [])
 
-    def test_herdr_inferred_mapped_repo_no_matching_pane_falls_back(self) -> None:
+    def test_herdr_inferred_mapped_repo_no_matching_pane_returns_unavailable(self) -> None:
         cfg = _router_config()
         seat_cfg = cfg["seats"]["Antigravity"]
         ev = {
@@ -308,14 +323,24 @@ class TestHerdrRepoInference(unittest.TestCase):
             "idempotency_key": "k-inferred-no-pane",
             "refs": {"product": "northidaholabs.com"},
         }
-        panes = [
+        panes_missing = [
             {"pane_id": "w1:p2", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/pointcloudcraft"},
             {"pane_id": "w1:pA", "agent": "agy", "agent_status": "done", "interactive_ready": True, "cwd": "/home/jim/Projects/agent-tools"},
         ]
-        prompted: list[tuple[str, str]] = []
-        dr = bus_router._deliver_herdr(ev, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes, prompted))
-        self.assertEqual(dr.status, "delivered")
-        self.assertEqual(prompted, [("default", "w1:p2")])
+        prompted_missing: list[tuple[str, str]] = []
+        dr_missing = bus_router._deliver_herdr(ev, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes_missing, prompted_missing))
+        self.assertEqual(dr_missing.status, "unavailable")
+        self.assertEqual(prompted_missing, [])
+
+        # Matching pane exists but is not ready alongside an idle non-matching pane: stay strict.
+        panes_unready = [
+            {"pane_id": "w1:p2", "agent": "agy", "agent_status": "idle", "interactive_ready": True, "cwd": "/home/jim/Projects/pointcloudcraft"},
+            {"pane_id": "w1:p3", "agent": "agy", "agent_status": "idle", "interactive_ready": False, "cwd": "/home/jim/Projects/northidaholabs"},
+        ]
+        prompted_unready: list[tuple[str, str]] = []
+        dr_unready = bus_router._deliver_herdr(ev, "Antigravity", seat_cfg, "herdr_pane", cfg, _mock_herdr(panes_unready, prompted_unready))
+        self.assertEqual(dr_unready.status, "unavailable")
+        self.assertEqual(prompted_unready, [])
 
     def test_herdr_routes_site_ref_only_to_matching_pane(self) -> None:
         cfg = _router_config()
@@ -438,6 +463,18 @@ class TestHerdrRepoInference(unittest.TestCase):
         self.assertEqual(
             routing._append_repo_ref(plain, "cessnajim/northidaholabs"),
             "publish.py --topic agent.assist --ref service=dns --note 'check records' --ref repo=cessnajim/northidaholabs",
+        )
+
+    def test_template_uses_field_handles_escaped_braces_and_specs(self) -> None:
+        escaped_tmpl = "publish.py --topic agent.assist --note '{{repo}}'"
+        self.assertFalse(routing._template_uses_field(escaped_tmpl, "repo"))
+        self.assertTrue(routing._template_uses_field("publish.py --ref repo={repo!s}", "repo"))
+        self.assertTrue(routing._template_uses_field("publish.py --ref repo={repo:s}", "repo"))
+
+        rendered = escaped_tmpl.format(actor="antigravity", owner="Grok Bot", repo="cessnajim/northidaholabs")
+        self.assertEqual(
+            routing._append_repo_ref(rendered, "cessnajim/northidaholabs"),
+            "publish.py --topic agent.assist --note '{repo}' --ref repo=cessnajim/northidaholabs",
         )
 
 

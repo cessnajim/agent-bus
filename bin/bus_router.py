@@ -1091,7 +1091,9 @@ def _foreground_matches(info: dict[str, Any], kind: str) -> bool:
     return False
 
 
-_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|$)")
+_GITHUB_REPO_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/|\?|#|$)"
+)
 
 
 def _config_lower_map(config: dict[str, Any] | None, key: str) -> dict[str, str]:
@@ -1202,7 +1204,7 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         elif explicit_repo:
             return result("unavailable", f"no repo root mapped for {repo}")
 
-    def eligible(a, *, require_cwd: bool = True):
+    def eligible(a):
         if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds:
             return False
         if a.get("agent_status") not in ("idle", "done"):
@@ -1211,7 +1213,7 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
             return False
         if not a.get("pane_id"):
             return False
-        if require_cwd and wanted is not None and not _pane_matches_cwd(a, wanted):
+        if wanted is not None and not _pane_matches_cwd(a, wanted):
             return False
         return True
 
@@ -1225,8 +1227,6 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         return result("unavailable", f"Herdr unavailable: {exc}")
 
     candidates = []
-    fallback_candidates = []
-    any_pane_matches_wanted = False
     allowed_sessions = seat_cfg.get("herdr_sessions")
     for s in sessions:
         if not isinstance(s, dict) or not s.get("running") or not s.get("name"):
@@ -1239,17 +1239,8 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         except Exception:
             continue
         for a in agents:
-            if not isinstance(a, dict) or str(a.get("agent") or "").lower() not in kinds or not a.get("pane_id"):
-                continue
-            if wanted is not None and _pane_matches_cwd(a, wanted):
-                any_pane_matches_wanted = True
-            if eligible(a, require_cwd=True):
+            if eligible(a):
                 candidates.append((name, a))
-            if wanted is not None and not explicit_repo and eligible(a, require_cwd=False):
-                fallback_candidates.append((name, a))
-    use_wanted = wanted is not None and (bool(explicit_repo) or any_pane_matches_wanted)
-    if wanted is not None and not explicit_repo and not any_pane_matches_wanted:
-        candidates = fallback_candidates
     candidates.sort(key=lambda x: 0 if x[1].get("agent_status") == "idle" else 1)
 
     preferred: tuple[str, str] | None = None
@@ -1278,7 +1269,7 @@ def _deliver_herdr(event, seat, seat_cfg, adapter, config, run_cmd, *, state_roo
         try:
             got = query("--session", name, "agent", "get", pane).get("result", {})
             current = got.get("agent") if isinstance(got.get("agent"), dict) else got
-            if not eligible(current, require_cwd=use_wanted):
+            if not eligible(current):
                 continue
             if current.get("pane_id") != pane or current.get("agent") != a.get("agent"):
                 continue
