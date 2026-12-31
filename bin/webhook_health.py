@@ -182,7 +182,7 @@ def inspect_failed_queue(
         if status not in ACTIVE_FAILURE_STATUSES:
             continue
         # Rate-limited wakes are healthy deferrals, not webhook failures
-        if str(entry.get("alert_status") or "").strip().lower() == "rate_deferred":
+        if str(entry.get("alert_status") or "").strip().lower() in ("rate_deferred", "waiter_deferred"):
             continue
         attempts = entry.get("attempts", 0)
         trace = entry.get("adapter_trace")

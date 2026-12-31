@@ -26,7 +26,7 @@ def _alias_key(name) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(name).casefold())
 
 
-def findings(catalog: dict) -> list[str]:
+def findings(catalog: dict, routing_doc: dict | None = None) -> list[str]:
     out: list[str] = []
     ext = catalog.get("external_actors")
     if not isinstance(ext, dict):
@@ -133,7 +133,28 @@ def findings(catalog: dict) -> list[str]:
         if isinstance(tmeta, dict) and "dormant" in tmeta and not isinstance(tmeta["dormant"], bool):
             out.append(f"{tname}: dormant must be a boolean")
 
+    if routing_doc is not None:
+        import routing
+        out.extend(routing.validate_routing(catalog, routing_doc))
+
     return out
+
+
+def check_root(root: Path) -> list[str]:
+    catalog = json.loads((root / "catalog" / "topics.json").read_text(encoding="utf-8"))
+    routing_doc: dict | None = None
+    parse_errors: list[str] = []
+    rpath = root / "catalog" / "routing.json"
+    if rpath.is_file():
+        try:
+            loaded = json.loads(rpath.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                routing_doc = loaded
+            else:
+                parse_errors.append("catalog/routing.json: expected a JSON object")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            parse_errors.append(f"catalog/routing.json: invalid JSON ({exc})")
+    return parse_errors + findings(catalog, routing_doc=routing_doc)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,8 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Validate external-actor catalog wiring")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    catalog = json.loads((ROOT / "catalog" / "topics.json").read_text())
-    found = findings(catalog)
+    found = check_root(ROOT)
     if args.json:
         print(json.dumps({"ok": not found, "findings": found}, indent=2))
     elif found:

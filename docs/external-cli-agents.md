@@ -25,6 +25,31 @@ The first `inbox` with no cursor file shows a recent window (last 3 days, at mos
 
 Main session only: a subagent must not ack the main actor's cursor.
 
+## Waiting for replies without polling timers
+
+Use `busctl.py wait` as a background command (Linux `inotify`, zero polling) instead of recurring timers checking `events/*.jsonl`:
+
+```bash
+~/Projects/agent-bus/bin/busctl.py wait \
+  --actor claude-code \
+  --topic agent.assist \
+  --ref request_id=<slug> --ref action=resolved,blocked_on_jim \
+  --after-key agent-assist-<slug>-req \
+  --timeout 900
+```
+
+While waiting, `busctl.py wait` holds a lease in `state/router/router.db` so `bus_router.py` suppresses duplicate headless `cli_oneshot` spawns (`handled_by_waiter`). If the waiting session exits or times out, normal seat routing resumes automatically.
+
+## Discovering where to hand off work
+
+```bash
+~/Projects/agent-bus/bin/busctl.py roster
+~/Projects/agent-bus/bin/busctl.py route --kind account --actor claude-code
+~/Projects/agent-bus/bin/busctl.py route --kind code --repo northidaholabs/pointcloudcraft --actor claude-code
+```
+
+`publish.py` resolves `owner=auto` (from `catalog/routing.json` repo ownership, else `Grok Bot`) and `owner=triage` on `work.owed` (and `helper=auto`/`triage` on `agent.assist`), and exits `2` on unknown targets.
+
 ## Proposed startup rules
 
 Paste one block into the matching Fedora rules file after Jim reviews it. Do not apply these from this repo. Host dotfiles are not modified here.

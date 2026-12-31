@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage | asks-autoclose | inbox | ack"""
+"""Inspect agent-bus: topics | state | today | tail | stall | owed | coverage | asks-autoclose | inbox | ack | wait | roster | route"""
 from __future__ import annotations
 import json, sys
 from pathlib import Path
@@ -88,6 +88,60 @@ def main():
             argv.append("--force")
         return inbox.ack_main(argv)
 
+    if args.cmd == "wait":
+        import bus_wait
+        argv = ["--actor", args.actor]
+        for t in getattr(args, "topic", None) or []:
+            argv += ["--topic", t]
+        for r in getattr(args, "ref", None) or []:
+            argv += ["--ref", r]
+        if getattr(args, "after_key", None):
+            argv += ["--after-key", args.after_key]
+        if getattr(args, "since", None):
+            argv += ["--since", args.since]
+        if getattr(args, "timeout", None) is not None:
+            argv += ["--timeout", str(args.timeout)]
+        if getattr(args, "no_lease", False):
+            argv.append("--no-lease")
+        return bus_wait.wait_main(argv, root=ROOT)
+
+    if args.cmd == "roster":
+        import routing
+        cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+        rows = routing.build_roster(ROOT, router_config_path=cfg_path)
+        if args.json:
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+        else:
+            print(routing.render_roster_table(rows))
+        return 0
+
+    if args.cmd == "route":
+        import routing
+        cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+        try:
+            doc = routing.resolve_route(
+                ROOT,
+                kind=args.kind,
+                repo=args.repo or "",
+                actor=args.actor or "",
+                router_config_path=cfg_path,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(doc, indent=2, ensure_ascii=False))
+        else:
+            print(f"kind: {doc['kind']}")
+            print(f"topic: {doc['topic']}")
+            print(f"owner: {doc['owner']} ({doc['reason']})")
+            print(f"push_enabled: {doc['push_enabled']}")
+            if doc.get("publish_template"):
+                print(f"publish: {doc['publish_template']}")
+            if doc.get("wait_template"):
+                print(f"wait: {doc['wait_template']}")
+        return 0
+
     # "today" = the America/Los_Angeles calendar day. Legacy events were filed
     # by Eastern date with -04:00 offsets; events_for_bus_day normalizes them.
     day = getattr(args, "day", None) or chase.bus_now().date().isoformat()
@@ -134,6 +188,23 @@ def argparse_parser():
     p_ack.add_argument("--topic", help="With --key or --ts, pin the cursor to this topic")
     p_ack.add_argument("--key", help="Ack through the event with this idempotency key")
     p_ack.add_argument("--force", action="store_true", help="Allow backwards cursor movement, or recover by acking the bus tail")
+    p_wait = sp.add_parser("wait", help="Block via inotify until a matching event arrives (zero polling)")
+    p_wait.add_argument("--actor", required=True)
+    p_wait.add_argument("--topic", action="append", default=[])
+    p_wait.add_argument("--ref", action="append", default=[])
+    p_wait.add_argument("--after-key")
+    p_wait.add_argument("--since")
+    p_wait.add_argument("--timeout", type=float, default=900.0)
+    p_wait.add_argument("--no-lease", action="store_true")
+    p_roster = sp.add_parser("roster", help="Show compact seat routing directory")
+    p_roster.add_argument("--json", action="store_true")
+    p_roster.add_argument("--config", help="Optional router.json path for push_enabled status")
+    p_route = sp.add_parser("route", help="Resolve target seat, topic, and publish/wait templates for a kind of work")
+    p_route.add_argument("--kind", required=True)
+    p_route.add_argument("--repo", default="")
+    p_route.add_argument("--actor", default="")
+    p_route.add_argument("--json", action="store_true")
+    p_route.add_argument("--config", help="Optional router.json path for push_enabled status")
     return ap
 
 if __name__ == "__main__":
