@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """2026-11-02: Writing Critic PASSes on Latah Dispatch (news.latah.northidaholabs.com) site copy
 fell through to the Admin default (lanes seo / content_studio were unmapped). Under roster v8,
-North Idaho Labs owns the NIL sites (draft-only, Jim merges); Content Studio proposes the copy
+North Idaho Labs owns the NIL sites (opens PRs and merges under rules.admin_merge); Content Studio proposes the copy
 (weekly Latah check + SEO) and pulls as a subscriber."""
 from __future__ import annotations
 import json, sys, unittest

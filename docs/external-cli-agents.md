@@ -6,7 +6,7 @@ Catalog: `external_actors` in `catalog/topics.json`. Canonical seats stay `Claud
 
 ## Publishing scope and refs
 
-- **`site.pr_opened` scope**: publish `site.pr_opened` only for public site deployable PRs (PRs on public site repos awaiting Jim's merge decision before a live deploy, e.g. `northidaholabs.com`, `naturenet.ai`, `news.latah`, `outandaboutwithjim.com`). Do not publish `site.pr_opened` for internal tooling, libraries, or non-site repos.
+- **`site.pr_opened` scope**: publish `site.pr_opened` only for public site deployable PRs (PRs on public site repos not yet merged under rules.admin_merge, before a live deploy, e.g. `northidaholabs.com`, `naturenet.ai`, `news.latah`, `outandaboutwithjim.com`). Do not publish `site.pr_opened` for internal tooling, libraries, or non-site repos.
 - **`category` and `product` refs**: on `site.pr_opened`, `site.deployed`, and `work.done`, include `--ref category=<category>` (one of `feature|bugfix|seo|ml-model|infra|qa|deploy`) and `--ref product=<product>` (short product name, e.g. `cad.northidaholabs.com`, `corridor/PCC`, `laz-to-dxf`, `naturenet`) for provider and workstream tracking.
 
 ## Pull and ack

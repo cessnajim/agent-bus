@@ -6,7 +6,8 @@
     "mandate": "Publish is part of done for catalog topics. Day ledger audits jsonl vs reality and backfills misses.",
     "dms": "Pull-first (Jim 2026-10-08). After publish, DM only the agents in must_act (resolved by publish.py: first matching must_act_rules entry, else must_act; refs.<key> tokens resolve from event refs; the actor is dropped). subscribers is the pull list: everyone on it reads the bus on its own runs. Bus is source of truth; DMs are best-effort push. ws.short_of_target nudge and chase unchanged.",
     "chase": "Primary (catalog owner; Grok Bot acts as Admin here) owns follow-through. Pull busctl stall, nudge the stall owner, publish chase.owed, verify the next bus event. A chat ack is not proof.",
-    "admin_merge": "Jim 2026-11-25 ('as written'): an agent may merge a pull request without Jim when ALL hold: (1) it changes only instruction or housekeeping files (AGENTS.md, CLAUDE.md, .cursor/rules/, .mailmap, .gitignore, docs/); (2) one of Jim's own agents opened it; (3) it is mergeable with nothing failing; (4) it implements something Jim already approved in words. Everything else is Jim's: code, anything that changes what a site or tool does, results, deploys, and any case where one of the four is in doubt. Merge at the commit you checked and tell Jim what you merged. Old stale pull requests: read and recommend merge or close; Jim sees only the unclear ones. The project board marks condition 1 (admin: true in board.json; 'Admin' on tasks.html). Condition 4 is never automatic: cite Jim's words.",
+    "admin_merge": "Jim 2027-01-01 8:08 AM PT ('Yes, with those exceptions', answering 'Drop your approval for merges that pass tests and Writing Critic?'; jim.answer jim-answer-2027-01-01-merge-approval-dropped): across all repos, an agent merges a PR without asking Jim on a card once its tests and CI pass. If the PR has public-facing wording, Writing Critic must also have passed its exact head SHA. Merge with gh pr merge --match-head-commit <sha>. After merging, the owner deploys under the usual merged-then-deploy rule. Jim gets one daily digest of merges. Still needs Jim's approval first: releases and package publishes, price or license changes, public posts, data deletion, and AWS or secrets changes. Never merge over failing or pending required checks or conflicts. Old stale pull requests: read and recommend merge or close.",
+    "admin_merge_superseded": "The 2026-11-25 rule (Jim decides merges, except agents merging instruction or housekeeping files under four conditions) and Larry's former per-PR approval card were superseded by Jim on 2027-01-01.",
     "jim_answer": "A jim.answer from a listed publisher carrying non-empty quote, where, ts_said, scope and owner counts as Jim's own decision (approval, refusal or hold) and only within its scope. Do not ask Jim again about that same decision. Anything outside that scope, including a separately required approval of a final draft, still needs Jim's own words. A refusal or hold is not an approval. If two decisions conflict, the one with the later ts_said wins within the overlapping scope. Missing refs: not an approval. Critic and other non-Jim gates still apply."
   },
   "follow_through": {
@@ -292,7 +293,7 @@
           ]
         }
       ],
-      "must_act_note": "v8 (2026-11-02): Latah Dispatch / NIL site copy -> North Idaho Labs (owns the NIL sites; implements as a draft PR, Jim merges). Matched first by asset prefix latah-dispatch* / news-latah* (whatever lane Critic used, e.g. seo or content_studio), or lane nil/north_idaho_labs/latah/latah_dispatch/news_latah/nil_site. Content Studio (weekly Latah check + SEO, proposes the copy) pulls as subscriber. Previously these fell through to the Admin default. Owner names now: Content Studio (youtube/social/listing/dam/shorts/oawj_shop/adobe_stock), OAWJ Shop (outreach/email/exclusive/licensing/sales), Consulting (marketplace/catalant/btg/evona/truebridge/investment); unknown lane -> Admin routes. Asset owner lane only: Content Studio (youtube/social/listing/dam/shorts/oawj_shop), OAWJ Shop (outreach/email/exclusive...), Consulting (marketplace/catalant/btg/evona/truebridge); unknown lane -> Admin routes. v7 (2026-10-23): lanes oawj_youtube/adobe_stock->Content Studio, oawj_licensing/oawj_sales->OAWJ Shop, investment->Consulting were falling through to Admin.",
+      "must_act_note": "v8 (2026-11-02): Latah Dispatch / NIL site copy -> North Idaho Labs (owns the NIL sites; implements through a PR merged under rules.admin_merge). Matched first by asset prefix latah-dispatch* / news-latah* (whatever lane Critic used, e.g. seo or content_studio), or lane nil/north_idaho_labs/latah/latah_dispatch/news_latah/nil_site. Content Studio (weekly Latah check + SEO, proposes the copy) pulls as subscriber. Previously these fell through to the Admin default. Owner names now: Content Studio (youtube/social/listing/dam/shorts/oawj_shop/adobe_stock), OAWJ Shop (outreach/email/exclusive/licensing/sales), Consulting (marketplace/catalant/btg/evona/truebridge/investment); unknown lane -> Admin routes. Asset owner lane only: Content Studio (youtube/social/listing/dam/shorts/oawj_shop), OAWJ Shop (outreach/email/exclusive...), Consulting (marketplace/catalant/btg/evona/truebridge); unknown lane -> Admin routes. v7 (2026-10-23): lanes oawj_youtube/adobe_stock->Content Studio, oawj_licensing/oawj_sales->OAWJ Shop, investment->Consulting were falling through to Admin.",
       "required_refs": [
         "lane",
         "packet_path",
@@ -1253,7 +1254,7 @@
       "dormant": true
     },
     "site.pr_opened": {
-      "description": "Public site PR opened and awaiting Jim's merge decision (via Larry); not live. Note any deploy hazard until merged.",
+      "description": "Public site PR opened and awaiting merge under rules.admin_merge; not live. Note any deploy hazard until merged.",
       "publishers": [
         "North Idaho Labs",
         "Content Studio",
@@ -1277,7 +1278,7 @@
         "site",
         "pr"
       ],
-      "done_means": "PR is open, unmerged, and queued to Jim through Larry; site.deployed follows after merge and live check.",
+      "done_means": "PR is open, unmerged, and waiting for tests/CI and, for public-facing wording, Writing Critic PASS on the exact head SHA (or Jim's approval for an exception under rules.admin_merge); site.deployed follows after merge and live check.",
       "state_file": null
     },
     "work.owed": {
