@@ -35,7 +35,7 @@ To see work owed by or to Claude Code, read the "Promised on the bus" section of
 
 Publish only what you did yourself, in this session, and only the topics on this page. Publishing is part of done.
 
-A pull request you opened on a public site repo and left for Jim to merge:
+A pull request you opened on a public site repo that is not merged yet:
 
 ```bash
 "$AGENT_BUS_ROOT/bin/publish.py" --topic site.pr_opened --actor "Claude Code" \
@@ -94,7 +94,7 @@ Rules that bite:
 
 ## Merging without Jim
 
-Jim's admin rule (`rules.admin_merge` in the catalog, 2026-11-25): an agent may merge a pull request without him when all four hold. It changes only instruction or housekeeping files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, `.mailmap`, `.gitignore`, `docs/`); one of Jim's own agents opened it; it is mergeable with nothing failing; and it implements something Jim already approved in words. Check the four against GitHub, merge at the commit you checked (`--match-head-commit`), and tell Jim what you merged. Everything else stays Jim's: code, results, deploys, and any case of doubt. The project board marks the first condition as `admin: true` in `board.json`.
+Jim's merge rule (`rules.admin_merge` in the catalog, 2027-01-01 8:08 AM PT, 'Yes, with those exceptions'; jim.answer `jim-answer-2027-01-01-merge-approval-dropped`): merge a pull request without asking Jim once its tests and CI pass. If it has public-facing wording, Writing Critic must also have passed its exact head SHA. Merge with `gh pr merge --match-head-commit <sha>`, then deploy under the usual merged-then-deploy rule. Jim gets one daily digest of merges. Still get Jim's approval first for releases and package publishes, price or license changes, public posts, data deletion, and AWS or secrets changes. His 2026-11-25 merge rule was superseded on 2027-01-01.
 
 ## What this seat cannot do
 
