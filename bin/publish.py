@@ -198,6 +198,30 @@ def publish_event(
     missing = [r for r in meta.get("required_refs", []) if r not in refs_clean]
     if missing:
         raise PublishError(f"missing required refs: {', '.join(missing)}", exit_code=2)
+    if topic == "jim.answer":
+        allowed_publishers = [buscov.canonical_actor(a, catalog) for a in meta.get("publishers", [])]
+        if canon_actor not in allowed_publishers:
+            raise PublishError(
+                f"actor {canon_actor!r} may not publish jim.answer; allowed: {', '.join(meta.get('publishers', []))}",
+                exit_code=2,
+            )
+        for r in meta.get("required_refs", []):
+            value = (refs or {}).get(r)
+            if isinstance(value, str):
+                refs_clean[r] = value  # keep Jim's words and scope exactly as given
+            elif not isinstance(value, int) or isinstance(value, bool):
+                raise PublishError(f"jim.answer ref {r} must be text", exit_code=2)
+            if not str(value).strip():
+                raise PublishError(f"jim.answer ref {r} must not be empty", exit_code=2)
+        from datetime import datetime
+        try:
+            said = datetime.fromisoformat(str(refs_clean["ts_said"]).replace("Z", "+00:00"))
+            if said.tzinfo is None:
+                raise ValueError("missing timezone")
+        except ValueError as exc:
+            raise PublishError(
+                "jim.answer ts_said must be an ISO 8601 timestamp with a UTC offset", exit_code=2
+            ) from exc
     enums = meta.get("ref_enums") or {}
     for ref_key, allowed in enums.items():
         if ref_key not in refs_clean:
@@ -478,11 +502,18 @@ def main() -> int:
     )
     args = ap.parse_args()
     try:
+        cli_refs = parse_kv(args.ref)
+        if args.topic == "jim.answer":
+            # Preserve literal quotes such as "true", "false" or "123".
+            for item in args.ref:
+                k, v = item.split("=", 1)
+                if k in ("quote", "where", "ts_said", "scope", "owner"):
+                    cli_refs[k] = v
         result = publish_event(
             topic=args.topic,
             actor=args.actor,
             key=args.key,
-            refs=parse_kv(args.ref),
+            refs=cli_refs,
             delta=parse_kv(args.delta),
             note=args.note,
             force=args.force,

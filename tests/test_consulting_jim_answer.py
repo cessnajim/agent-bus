@@ -38,7 +38,8 @@ class ConsultingJimAnswer(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         e = hits[0]
         self.assertIn(buscov.canonical_actor(e["actor"], CAT), M["publishers"])
-        for r in M["required_refs"]:
+        # Historical event: recorded before the 2027-01-01 verbatim-quote schema.
+        for r in ("ask_id", "owner", "answer"):
             self.assertIn(r, e["refs"])
 
 

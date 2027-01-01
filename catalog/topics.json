@@ -1,12 +1,13 @@
 {
-  "version": 8,
+  "version": 9,
   "owner": "Admin",
   "rules": {
     "new_topic": "Admin only. Add when >=2 subscribers, recurring, and done_means is nameable. No mid-turn invention.",
     "mandate": "Publish is part of done for catalog topics. Day ledger audits jsonl vs reality and backfills misses.",
     "dms": "Pull-first (Jim 2026-10-08). After publish, DM only the agents in must_act (resolved by publish.py: first matching must_act_rules entry, else must_act; refs.<key> tokens resolve from event refs; the actor is dropped). subscribers is the pull list: everyone on it reads the bus on its own runs. Bus is source of truth; DMs are best-effort push. ws.short_of_target nudge and chase unchanged.",
     "chase": "Primary (catalog owner; Grok Bot acts as Admin here) owns follow-through. Pull busctl stall, nudge the stall owner, publish chase.owed, verify the next bus event. A chat ack is not proof.",
-    "admin_merge": "Jim 2026-11-25 ('as written'): an agent may merge a pull request without Jim when ALL hold: (1) it changes only instruction or housekeeping files (AGENTS.md, CLAUDE.md, .cursor/rules/, .mailmap, .gitignore, docs/); (2) one of Jim's own agents opened it; (3) it is mergeable with nothing failing; (4) it implements something Jim already approved in words. Everything else is Jim's: code, anything that changes what a site or tool does, results, deploys, and any case where one of the four is in doubt. Merge at the commit you checked and tell Jim what you merged. Old stale pull requests: read and recommend merge or close; Jim sees only the unclear ones. The project board marks condition 1 (admin: true in board.json; 'Admin' on tasks.html). Condition 4 is never automatic: cite Jim's words."
+    "admin_merge": "Jim 2026-11-25 ('as written'): an agent may merge a pull request without Jim when ALL hold: (1) it changes only instruction or housekeeping files (AGENTS.md, CLAUDE.md, .cursor/rules/, .mailmap, .gitignore, docs/); (2) one of Jim's own agents opened it; (3) it is mergeable with nothing failing; (4) it implements something Jim already approved in words. Everything else is Jim's: code, anything that changes what a site or tool does, results, deploys, and any case where one of the four is in doubt. Merge at the commit you checked and tell Jim what you merged. Old stale pull requests: read and recommend merge or close; Jim sees only the unclear ones. The project board marks condition 1 (admin: true in board.json; 'Admin' on tasks.html). Condition 4 is never automatic: cite Jim's words.",
+    "jim_answer": "A jim.answer from a listed publisher carrying non-empty quote, where, ts_said, scope and owner counts as Jim's own decision (approval, refusal or hold) and only within its scope. Do not ask Jim again about that same decision. Anything outside that scope, including a separately required approval of a final draft, still needs Jim's own words. A refusal or hold is not an approval. If two decisions conflict, the one with the later ts_said wins within the overlapping scope. Missing refs: not an approval. Critic and other non-Jim gates still apply."
   },
   "follow_through": {
     "primary": "Admin",
@@ -954,27 +955,62 @@
       "state_file": null
     },
     "jim.answer": {
-      "description": "Dormant: Jim's answers live in /workspace/jim-asks/queue.jsonl (single source of truth).",
+      "description": "Record of a decision Jim made himself, in his exact words. Published immediately when Jim decides, approves, refuses, or sets or lifts a hold.",
       "publishers": [
         "Grok Bot",
         "Admin",
         "Job Search",
-        "Consulting"
+        "Consulting",
+        "Antigravity",
+        "Claude Code",
+        "Grok CLI"
       ],
       "subscribers": [
-        "Admin"
+        "Admin",
+        "Job Search",
+        "Writing Critic",
+        "Unemployment",
+        "Consulting",
+        "Markets",
+        "North Idaho Labs",
+        "NatureNet",
+        "Books",
+        "Content Studio",
+        "Social Media",
+        "OAWJ Shop",
+        "Travel & Personal",
+        "Grok Bot",
+        "Outcome Critic",
+        "Claude Code",
+        "Antigravity",
+        "Grok CLI"
       ],
       "must_act": [
         "refs.owner"
       ],
       "required_refs": [
-        "ask_id",
-        "owner",
-        "answer"
+        "quote",
+        "where",
+        "ts_said",
+        "scope",
+        "owner"
       ],
       "done_means": "Owner acted on the answer (next lane event) or published learning.applied.",
       "state_file": null,
-      "dormant": true
+      "optional_refs": [
+        "ask_id",
+        "answer"
+      ],
+      "ref_notes": {
+        "quote": "Jim's exact words. Never paraphrase, and never publish a jim.answer for something Jim did not say.",
+        "where": "Where Jim said it, e.g. herdr w1/p3 or Larry chat.",
+        "ts_said": "ISO 8601 time Jim said it, with UTC offset, e.g. 2027-01-01T06:53:27-08:00.",
+        "scope": "Exactly what the decision covers, including any remaining conditions. Include the queue row's scope when answering an existing ask.",
+        "owner": "The seat responsible for acting on the decision.",
+        "ask_id": "Optional id of the matching row in Larry's asks queue."
+      },
+      "rule": "A jim.answer from a listed publisher carrying non-empty quote, where, ts_said, scope and owner counts as Jim's own decision (approval, refusal or hold) and only within its scope. Do not ask Jim again about that same decision. Anything outside that scope, including a separately required approval of a final draft, still needs Jim's own words. A refusal or hold is not an approval. If two decisions conflict, the one with the later ts_said wins within the overlapping scope. Missing refs: not an approval. Critic and other non-Jim gates still apply.",
+      "queue_sync": "jim.answer is the record of Jim's words. Larry's asks queue at /workspace/jim-asks/queue.jsonl on the box holds questions waiting for Jim. An open queue row that matches a valid jim.answer by ask_id (row id, ask_id or key) or by scope (row scope, meta.scope, or the full question/ask text; case and whitespace ignored) is treated as answered, and Larry or the asking agent must not ask again. The existing bin/asks_autoclose.py appends an answered row; it does not close a separate ask that merely mentions the same PR. The hourly copy at Fedora ~/.local/share/agent-graph/inputs/jim-asks-queue.jsonl is a read-only mirror of the box queue and may lag; on conflict, jim.answer wins for Jim's words. Give each separate decision, such as approval of a final draft, its own distinct scope."
     },
     "learning.proposal": {
       "description": "Evidence-backed change proposal from the Friday learning review",
@@ -1534,8 +1570,8 @@
       "done_means": "Helper resolved the request directly without bothering Jim (action=resolved with non-secret confirmation/info) or escalated to Jim only when blocked (action=blocked_on_jim with ask_id). Never put raw passwords, tokens, or keys in refs or note."
     }
   },
-  "updated_at": "2026-12-27",
-  "updated_note": "Harness optimization pass (Jim 2026-12-27 t644u): unified CLI push/pull policy, marked quiet/hold topics with advisory dormant:true, replaced retired agent names in notes, and moved changelog history to git.",
+  "updated_at": "2027-01-01",
+  "updated_note": "Reactivated jim.answer for Jim's verbatim decisions from Larry, Antigravity, Claude Code and Grok CLI (Jim 2027-01-01).",
   "agents": {
     "Admin": "fa50d9b1-127a-404a-81d2-7bf61b49e1fe",
     "Job Search": "a8926586-fbf3-4d6c-8f0a-790e65ead1bd",
