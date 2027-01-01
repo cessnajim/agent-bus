@@ -59,9 +59,34 @@ class Publishers(unittest.TestCase):
                     continue
                 seen += 1
                 self.assertIn(actor, T[t]["publishers"], k)
-                for r in T[t]["required_refs"]:
+                required = T[t]["required_refs"]
+                if t == "jim.answer" and chase.ts_sort_key(e.get("ts")) < chase.ts_sort_key("2027-01-01T07:04:17-08:00"):
+                    # Historical event: recorded before the 2027-01-01 verbatim-quote schema.
+                    required = ("ask_id", "owner", "answer")
+                for r in required:
                     self.assertIn(r, e.get("refs") or {}, k)
         self.assertGreater(seen, 0)
+
+    def test_new_logged_jim_answers_use_verbatim_schema(self):
+        events = ROOT / "events"
+        if not events.is_dir():
+            self.skipTest("no events directory")
+        required = T["jim.answer"]["required_refs"]
+        self.assertEqual(required, ["quote", "where", "ts_said", "scope", "owner"])
+        cutoff = chase.ts_sort_key("2027-01-01T07:04:17-08:00")
+        for day in sorted(events.glob("*.jsonl")):
+            if day.stem < "2027-01-01":
+                continue
+            for e in chase.read_jsonl(day):
+                if e.get("topic") != "jim.answer":
+                    continue
+                if chase.ts_sort_key(e.get("ts")) < cutoff:
+                    continue
+                k = e.get("idempotency_key", "")
+                refs = e.get("refs") or {}
+                for r in required:
+                    self.assertIn(r, refs, k)
+                    self.assertTrue(str(refs[r]).strip(), f"{k}: {r} is empty")
 
 
 if __name__ == "__main__":
