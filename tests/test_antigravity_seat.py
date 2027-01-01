@@ -26,7 +26,7 @@ class AntigravitySeat(unittest.TestCase):
             self.assertIn(NAME, T[topic]["subscribers"], topic)
 
     def test_publishes_nothing_else(self):
-        allowed = {"site.deployed", "site.pr_opened", "work.owed", "work.done", "agent.assist"}
+        allowed = {"site.deployed", "site.pr_opened", "work.owed", "work.done", "agent.assist", "jim.answer"}
         for topic, meta in T.items():
             if topic not in allowed:
                 self.assertNotIn(NAME, meta.get("publishers", []), topic)

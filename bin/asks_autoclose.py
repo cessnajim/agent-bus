@@ -17,6 +17,10 @@ A row matches an outcome when
   (b) same repo AND same PR number. PR numbers come from github.com/<owner>/<repo>/pull/<n>,
       'PR #n', '#n' next to a repo name, and 'pr<n>' in ids/keys. Repo names come from the
       same places plus refs.repo. A PR number with no repo on either side never matches.
+A valid jim.answer (quote, where, ts_said, scope, owner) also answers an open row when
+its ask_id names the row or its scope equals the row's scope (or meta.scope), or the
+row's full question/ask, ignoring case and whitespace. jim.answer never matches by PR.
+
 Only rows whose latest status is open / pending / waiting* are closed. The queue is
 append-only: closing rows are appended, nothing is rewritten. Last row per id wins;
 a partial closing row is merged over the earlier rows of that id by readers that fold
@@ -159,14 +163,92 @@ def ask_ids_named(e: dict) -> set[str]:
     return ids
 
 
-def plan(queue_rows: list[dict], events: list[dict]) -> list[dict]:
+def _norm(value) -> str:
+    if value is None:
+        return ""
+    return " ".join(str(value).casefold().split())
+
+
+def jim_answers(events: list[dict], events_dir: Path | None = None) -> list[dict]:
+    """Only complete verbatim decisions count; legacy events without quotes do not."""
+    here = Path(__file__).resolve().parent.parent / "catalog" / "topics.json"
+    candidates = [here]
+    if events_dir is not None:
+        candidates.insert(0, events_dir.expanduser().resolve().parent / "catalog" / "topics.json")
+    catalog = None
+    for c in candidates:
+        if c.is_file():
+            catalog = json.loads(c.read_text())
+            break
+    out = []
+    for e in events:
+        if e.get("topic") != "jim.answer":
+            continue
+        refs = e.get("refs") or {}
+        if not all(refs.get(k) is not None and str(refs.get(k)).strip() for k in
+                   ("quote", "where", "ts_said", "scope", "owner")):
+            continue
+        if chase.parse_ts(str(refs["ts_said"])) is None:
+            continue
+        if catalog is not None:
+            pubs = (catalog.get("topics", {}).get("jim.answer") or {}).get("publishers", [])
+            canon = chase.canonical_name(e.get("actor"), catalog)
+            if canon not in [chase.canonical_name(a, catalog) for a in pubs]:
+                continue
+        elif _norm(e.get("actor")) not in {
+            # Standalone box copy has no catalog; publish.py stores canonical actors.
+            "grok bot", "larry", "admin", "job search", "consulting",
+            "antigravity", "claude code", "grok cli",
+        }:
+            continue
+        out.append(e)
+    out.sort(key=lambda e: chase.ts_sort_key(str(e["refs"]["ts_said"])), reverse=True)
+    return out
+
+
+def jim_answer_match(i: str, row: dict, e: dict) -> str | None:
+    refs = e["refs"]
+    ids = {i}
+    for k in ("id", "ask_id", "key"):
+        if row.get(k):
+            ids.add(str(row[k]))
+    if refs.get("ask_id") is not None and str(refs["ask_id"]).strip():
+        if ask_ids_named(e) & ids:
+            return f"linked ask id {i}"
+    scope = _norm(refs.get("scope"))
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    candidates = [row.get("scope"), meta.get("scope")]
+    # If the row declares a scope, only that declared scope counts.
+    if not any(_norm(c) for c in candidates):
+        candidates = [row.get("question"), row.get("ask"), row.get("q")]
+    if scope and any(scope == _norm(c) for c in candidates):
+        return f"matching scope: {refs['scope']}"
+    return None
+
+
+def plan(queue_rows: list[dict], events: list[dict], events_dir: Path | None = None) -> list[dict]:
     folded = latest_rows(queue_rows)
-    outs = outcomes(events)
+    # Only decisions published as a dedicated outcome use the generic PR matcher.
+    outs = [e for e in outcomes(events) if e.get("topic") != "jim.answer"]
+    answers = jim_answers(events, events_dir)
     plans = []
     for i, row in folded.items():
         if not is_open(row):
             continue
         want = pr_refs(row, i)
+        answered = False
+        for e in answers:
+            why = jim_answer_match(i, row, e)
+            if why:
+                plans.append({"id": i, "idfield": row.get("_idfield", "id"), "why": why,
+                              "topic": "jim.answer", "bus_key": e.get("idempotency_key"),
+                              "bus_ts": e.get("ts"), "answer": e["refs"]["quote"],
+                              "ts_said": e["refs"]["ts_said"],
+                              "ask": str(row.get("ask") or row.get("q") or row.get("question") or "")[:100]})
+                answered = True
+                break
+        if answered:
+            continue
         for e in outs:
             why = None
             if i in ask_ids_named(e):
@@ -185,7 +267,7 @@ def plan(queue_rows: list[dict], events: list[dict]) -> list[dict]:
 
 
 def closing_row(p: dict, now: datetime) -> dict:
-    return {
+    row = {
         p["idfield"]: p["id"],
         "ts": now.isoformat(timespec="seconds"),
         "status": f"closed: auto-closed on bus {p['topic']} ({p['why']})",
@@ -195,6 +277,9 @@ def closing_row(p: dict, now: datetime) -> dict:
         "bus_key": p["bus_key"],
         "bus_ts": p["bus_ts"],
     }
+    if p.get("topic") == "jim.answer":
+        row.update(status="answered", answer=p["answer"], answered_at=p["ts_said"])
+    return row
 
 
 def append_rows(path: Path, rows: list[dict]) -> None:
@@ -226,7 +311,8 @@ def main(argv=None) -> int:
         print(json.dumps({"status": "queue_missing", "queue": str(q)}))
         return 0 if not a.apply else 1
     rows = read_queue(q)
-    plans = plan(rows, load_events(Path(a.events_dir).expanduser()))
+    events_path = Path(a.events_dir).expanduser()
+    plans = plan(rows, load_events(events_path), events_dir=events_path)
     now = datetime.now().astimezone()
     result = {"mode": "apply" if a.apply else "dry-run", "queue": str(q), "would_close": plans}
     if a.apply and plans:
