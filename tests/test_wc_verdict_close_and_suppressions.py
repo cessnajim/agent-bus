@@ -6,7 +6,7 @@ auto-close Writing Critic owed items when its verdict lands; hide Social Media's
 stall entries from the silent, stalled and owed reports. Nothing rewrites event history.
 """
 from __future__ import annotations
-import json, os, sys, unittest
+import json, os, sys, tempfile, unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +16,21 @@ import chase  # noqa: E402
 import inbox  # noqa: E402
 
 CAT = json.loads((ROOT / "catalog" / "topics.json").read_text())
+
+
+def setUpModule():
+    """The stall scan also reads Writing Critic verdicts from the full event log under
+    AGENT_BUS_ROOT. Point it at an empty folder so the live bus cannot close a test item."""
+    global _PREV_ROOT
+    _PREV_ROOT = os.environ.get("AGENT_BUS_ROOT")
+    os.environ["AGENT_BUS_ROOT"] = tempfile.mkdtemp(prefix="wc-verdict-test-")
+
+
+def tearDownModule():
+    if _PREV_ROOT is None:
+        os.environ.pop("AGENT_BUS_ROOT", None)
+    else:
+        os.environ["AGENT_BUS_ROOT"] = _PREV_ROOT
 NOW = datetime(2027, 1, 1, 16, 0, tzinfo=chase.BUS_TZ)
 PR = "https://github.com/cessnajim/northidaholabs/pull/542"
 
