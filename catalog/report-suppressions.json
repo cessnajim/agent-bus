@@ -1,0 +1,34 @@
+{
+  "_comment": "Reversible report suppressions. Rows listed here are hidden from the stalled/owed reports (graphq.py stalls, busctl stall/owed). No bus event is deleted or changed. Remove an entry to show its rows again.",
+  "suppress": [
+    {
+      "topic": "social.post",
+      "actor": "Social Media",
+      "keys": [
+        "presence-li-yt-2026-11-03",
+        "oawj-ig-reel5-draft-2026-11-07",
+        "oawj-ig-reel5-draft-r2-2026-11-07",
+        "oawj-ig-reel6-draft-2026-11-10",
+        "oawj-ig-reel6-draft-r2-2026-11-10",
+        "li-weekly-nil-2026-11-11-draft",
+        "li-weekly-naturenet-2026-11-11-draft",
+        "oawj-ig-reel7-draft-2026-11-13",
+        "oawj-ig-reel7-r2-draft-2026-11-14",
+        "oawj-ig-reel8-draft-2026-11-17",
+        "li-weekly-nil-2026-11-18-draft",
+        "li-weekly-naturenet-2026-11-18-draft",
+        "oawj-ig-reel9-draft-2026-11-20"
+      ],
+      "reports": [
+        "stalls",
+        "owed",
+        "silent"
+      ],
+      "date": "2027-01-01",
+      "jim_quote": "Yes, all three",
+      "where": "larry-card t3512s15197, 4:12 PM PT",
+      "ask_id": "ask-admin-three-simplifications-20270101",
+      "reason": "Hide Social Media's November 2026 stall entries (old draft social.post rows with no later event). October 2026 drafts stay visible."
+    }
+  ]
+}
