@@ -937,6 +937,167 @@ def _short_stall(topic: str, meta: dict, chase: dict, events: list[dict], states
     )
 
 
+# --- Derived closes and report suppressions (Jim 2027-01-01 4:12 PM PT, "Yes, all three") ---
+
+WC_VERDICT_TOPICS = ("critic.pass", "critic.pass.outbound", "critic.revise")
+WC_OWNERS = {"writing critic", "writing-critic", "writingcritic"}
+SUPPRESSIONS_FILE = "report-suppressions.json"
+
+
+def _is_writing_critic(owner) -> bool:
+    return str(owner or "").strip().casefold() in WC_OWNERS
+
+
+def _pr_id(value) -> str:
+    """'owner/repo#N' from a PR URL or 'owner/repo#N'; '' when not a PR."""
+    text = str(value or "").strip().rstrip("/")
+    if not text:
+        return ""
+    m = re.search(r"github\.com/([^/]+/[^/]+)/pull/(\d+)", text)
+    if m:
+        return f"{m.group(1).lower()}#{m.group(2)}"
+    m = re.fullmatch(r"([^/\s]+/[^/#\s]+)#(\d+)", text)
+    if m:
+        return f"{m.group(1).lower()}#{m.group(2)}"
+    return ""
+
+
+def _sha_match(a, b) -> bool:
+    a = str(a or "").strip().lower()
+    b = str(b or "").strip().lower()
+    if len(a) < 7 or len(b) < 7:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def wc_verdict_closes(owed_ev: dict, verdict: dict) -> bool:
+    """True when a Writing Critic verdict event answers this Writing Critic work.owed item.
+
+    The verdict must come after the owed item. It matches when its key (or refs.work_id)
+    is the work_id, or the key is the work_id plus a suffix such as '-pass'. Otherwise it
+    matches when both name the same PR and the same head SHA. A verdict on another head
+    of the same PR does not close the item.
+    """
+    if verdict.get("topic") not in WC_VERDICT_TOPICS:
+        return False
+    if str(verdict.get("actor") or "").strip().casefold() not in WC_OWNERS:
+        return False
+    refs = owed_ev.get("refs") or {}
+    if not _is_writing_critic(refs.get("owner")):
+        return False
+    if not event_is_after(verdict, owed_ev):
+        return False
+    wid = str(refs.get("work_id") or "").strip()
+    if not wid:
+        return False
+    vrefs = verdict.get("refs") or {}
+    vkey = str(verdict.get("idempotency_key") or "").strip()
+    if vkey == wid or str(vrefs.get("work_id") or "").strip() == wid:
+        return True
+    if vkey.startswith(wid + "-"):
+        return True
+    owed_pr = _pr_id(refs.get("pr"))
+    v_pr = _pr_id(vrefs.get("pr") or vrefs.get("asset"))
+    if owed_pr and owed_pr == v_pr and _sha_match(refs.get("head_sha"), vrefs.get("head_sha")):
+        return True
+    return False
+
+
+def wc_verdict_closed_ids(events: list[dict]) -> set[str]:
+    """work_ids of Writing Critic work.owed items that a later WC verdict answers.
+
+    Derived only: no event is written or changed. A later work.owed republished under the
+    same work_id after that verdict is open again only if no verdict follows it.
+    """
+    latest: dict[str, dict] = {}
+    for ev in events:
+        refs = ev.get("refs") or {}
+        if ev.get("topic") == "work.owed" and refs.get("work_id") not in (None, ""):
+            latest[str(refs["work_id"])] = ev
+    verdicts = [ev for ev in events if ev.get("topic") in WC_VERDICT_TOPICS]
+    closed: set[str] = set()
+    for wid, owed_ev in latest.items():
+        if not _is_writing_critic((owed_ev.get("refs") or {}).get("owner")):
+            continue
+        if any(wc_verdict_closes(owed_ev, v) for v in verdicts):
+            closed.add(wid)
+    return closed
+
+
+def load_report_suppressions(root: Path | None = None) -> list[dict]:
+    """Entries from catalog/report-suppressions.json, or [] when absent or unreadable."""
+    path = (root or bus_root()) / "catalog" / SUPPRESSIONS_FILE
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    rows = data.get("suppress") if isinstance(data, dict) else data
+    return [r for r in (rows or []) if isinstance(r, dict)]
+
+
+def stall_suppressed(topic, actor, key, day, suppressions: list[dict]) -> bool:
+    """True when a stall row is on the reversible suppression list.
+
+    An entry matches on topic and actor, plus either its listed keys or its month
+    (YYYY-MM, compared with the event day). Removing the entry brings the rows back.
+    """
+    t = str(topic or "")
+    a = str(actor or "").strip().casefold()
+    k = str(key or "")
+    d = str(day or "")
+    for row in suppressions or []:
+        if str(row.get("topic") or "") != t:
+            continue
+        if str(row.get("actor") or "").strip().casefold() != a:
+            continue
+        keys = [str(x) for x in (row.get("keys") or [])]
+        if keys and k in keys:
+            return True
+        month = str(row.get("month") or "")
+        if month and d.startswith(month):
+            return True
+    return False
+
+
+_WC_CLOSED_CACHE: dict = {}
+
+
+def _all_wc_verdicts() -> list[dict]:
+    """Writing Critic verdicts from the full event log (stall scans only load a lookback window)."""
+    events_dir = bus_root() / "events"
+    try:
+        stamp = tuple(sorted((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in events_dir.glob("*.jsonl")))
+    except OSError:
+        return []
+    hit = _WC_CLOSED_CACHE.get("verdicts")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    rows = [ev for ev in load_all_event_rows(events_dir) if ev.get("topic") in WC_VERDICT_TOPICS]
+    _WC_CLOSED_CACHE["verdicts"] = (stamp, rows)
+    return rows
+
+
+def _wc_closed_for(events: list[dict]) -> set[str]:
+    """work_ids closed by a Writing Critic verdict, from `events` plus the full verdict log."""
+    pool = list(events)
+    seen = {(ev.get("ts"), ev.get("topic"), ev.get("idempotency_key")) for ev in pool}
+    for ev in _all_wc_verdicts():
+        k = (ev.get("ts"), ev.get("topic"), ev.get("idempotency_key"))
+        if k not in seen:
+            seen.add(k)
+            pool.append(ev)
+    # The latest work.owed per work_id must also come from the full log.
+    events_dir = bus_root() / "events"
+    for ev in load_all_event_rows(events_dir):
+        if ev.get("topic") != "work.owed":
+            continue
+        k = (ev.get("ts"), ev.get("topic"), ev.get("idempotency_key"))
+        if k not in seen:
+            seen.add(k)
+            pool.append(ev)
+    return wc_verdict_closed_ids(pool)
+
+
 def _trigger_cleared(trigger: dict, events: list[dict], chase: dict) -> bool:
     expect = set(split_expect(chase.get("expect"), None))
     match_keys = list(chase.get("match") or [])
@@ -993,6 +1154,12 @@ def open_expect_triggers(topic: str, chase: dict, events: list[dict]) -> dict[st
         if topic == "critic.pass" and non_agent_submit_pass_reason(ev):
             continue
         if _trigger_cleared(ev, events, chase):
+            continue
+        if (
+            topic == "work.owed"
+            and _is_writing_critic(refs.get("owner"))
+            and str(refs.get("work_id") or "") in _wc_closed_for(events)
+        ):
             continue
         ident = ":".join([topic] + [norm(refs.get(key)) for key in match_keys]) if match_keys else f"{topic}:{ev.get('idempotency_key') or ev.get('ts')}"
         prev = open_by_id.get(ident)
@@ -1101,6 +1268,18 @@ def detect_stalls(catalog: dict, events: list[dict], states: dict, now: datetime
             continue
         stalls.extend(_expect_stalls(topic, chase, ordered, follow, now, owed))
     stalls.extend(_manual_owed_stalls(owed, ordered, stalls, follow, now))
+    suppressions = load_report_suppressions()
+    if suppressions:
+        stalls = [
+            row for row in stalls
+            if not stall_suppressed(
+                row.get("source_topic"),
+                row.get("owner"),
+                row.get("stall_id"),
+                str(row.get("since") or "")[:10],
+                suppressions,
+            )
+        ]
     stalls.sort(key=lambda row: (not row["nudge_due"], -(row["age_minutes"] or 0), row["stall_id"]))
     debounce = int_or_none(follow.get("debounce_minutes"))
     return {

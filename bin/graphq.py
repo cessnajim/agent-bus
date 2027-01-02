@@ -256,6 +256,7 @@ def _run_stalls(
 
     stalled_rows: list[dict] = []
     seen_uids: set[str] = set()
+    suppressions = chase.load_report_suppressions()
 
     for topic, ch in chase_topics.items():
         open_by_id = chase.open_expect_triggers(topic, ch, ordered)
@@ -268,6 +269,8 @@ def _run_stalls(
                 continue
             seen_uids.add(uid)
             refs = ev.get("refs") or {}
+            if chase.stall_suppressed(topic, ev.get("actor"), ev.get("idempotency_key"), ev.get("day"), suppressions):
+                continue
             stalled_rows.append({
                 "topic": topic,
                 "actor": ev["actor"],
@@ -280,7 +283,7 @@ def _run_stalls(
     legacy_topics = {"fte.park", "social.post", "shop.exclusive_draft_ready", "fte.hold_cleared"} - set(chase_topics)
     if legacy_topics:
         for r in conn.execute(
-            """SELECT uid, topic, actor, coalesce(company, '') AS subject,
+            """SELECT uid, topic, actor, key, ts, coalesce(company, '') AS subject,
                       substr(coalesce(role, ''), 1, 50) AS role, day, epoch, status
                FROM events
                WHERE test = 0 AND epoch < ? AND next_uid IS NULL""",
@@ -296,6 +299,8 @@ def _run_stalls(
             if r["uid"] in seen_uids:
                 continue
             seen_uids.add(r["uid"])
+            if chase.stall_suppressed(t, r["actor"], r["key"], r["day"] or str(r["ts"] or "")[:10], suppressions):
+                continue
             stalled_rows.append({
                 "topic": t,
                 "actor": r["actor"],

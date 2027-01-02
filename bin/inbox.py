@@ -302,6 +302,9 @@ def open_work_owed(ordered: list[dict], actor: str, catalog: dict) -> list[dict]
             closed.discard(wid)
         elif topic == "work.done" and wid in latest and chase.event_is_after(ev, latest[wid]):
             closed.add(wid)
+    # Derived close (Jim 2027-01-01): a later Writing Critic verdict on the same
+    # review closes a Writing Critic work.owed item even without work.done.
+    closed |= chase.wc_verdict_closed_ids(ordered)
     items = []
     for wid, ev in latest.items():
         if wid in closed:
