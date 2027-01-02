@@ -249,7 +249,14 @@ def plan(queue_rows: list[dict], events: list[dict], events_dir: Path | None = N
                 break
         if answered:
             continue
+        ask_ts = chase.parse_ts(str(row.get("created") or row.get("ts") or ""))
         for e in outs:
+            # An outcome from before the ask was filed cannot be that ask's completion.
+            # 2027-01-01: work.done of a retracted assist at 13:42 cited PR #126 and
+            # closed ask-pcc-v142-release-20270101, filed at 13:44, while the PR stayed open.
+            ev_ts = chase.parse_ts(str(e.get("ts") or ""))
+            if ask_ts is not None and ev_ts is not None and ev_ts < ask_ts:
+                continue
             why = None
             if i in ask_ids_named(e):
                 why = f"linked ask id {i}"
